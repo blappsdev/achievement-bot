@@ -92,10 +92,14 @@ export async function buildCelebration(discordUserId: string, steamId: string, g
   };
 }
 
-export async function buildPreview(steamId: string) {
+// Anyone can ask for this, linked or not, so the button uses Steam's /my/ link.
+export async function buildPreview() {
   const total = (await getGameAchievements(PREVIEW_APP)).length;
-  const message = await buildAlert(PREVIEW_APP, "Vampire Survivors", steamId, total - PREVIEW_ADDED, PREVIEW_ADDED);
+  const message = await buildAlert(PREVIEW_APP, "Vampire Survivors", "", total - PREVIEW_ADDED, PREVIEW_ADDED);
   const [embed] = message.embeds;
+  message.components[0].components[0].setURL(`https://steamcommunity.com/my/stats/${PREVIEW_APP}/achievements`);
+  embed.setAuthor({ name: "💔 Steam · 100% lost (sample)" });
+  embed.setFooter({ text: "This is a sample. You haven't lost anything." });
   embed.setDescription(
     `${embed.data.description}\n\n🧄 Yes, ${PREVIEW_ADDED} in one update. That makes ${total}, and they've probably added more while you were reading this.`,
   );

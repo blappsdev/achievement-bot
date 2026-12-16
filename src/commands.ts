@@ -19,19 +19,21 @@ import {
   TextInputStyle,
 } from "discord.js";
 import { buildPreview } from "./alert.js";
-import { claimLink, scansAreFull, startLinkCooldown } from "./limits.js";
+import { claimLink, claimPreview, scansAreFull, startLinkCooldown } from "./limits.js";
 import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import {
   buildChannelIntro,
   getServerChannel,
+  lostTargets,
   missingPermissions,
+  postInServer,
   removeServer,
   renderShare,
   SHARE_PREFIX,
   setServerChannel,
 } from "./servers.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
-import { getLink, listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
+import { listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
 
 const LINK_BUTTON = "link";
 const LINK_MODAL = "linkmodal";
@@ -49,10 +51,7 @@ const PERSONAL_COMMANDS = [
     ),
   new SlashCommandBuilder().setName("perfect").setDescription("List your 100% games, and the ones that lost it"),
   new SlashCommandBuilder().setName("unlink").setDescription("Stop all alerts and delete your data from the bot"),
-  // Local testing only: DMs a sample alert.
-  ...(process.env.ACHIEVEMENT_PREVIEW === "1"
-    ? [new SlashCommandBuilder().setName("preview").setDescription("DM me a sample alert")]
-    : []),
+  new SlashCommandBuilder().setName("preview").setDescription("Send me a sample of the alert I'd get"),
 ].map((command) =>
   command
     // Works in servers and as a personal install.
@@ -213,9 +212,32 @@ async function handleChannel(interaction: ChatInputCommandInteraction): Promise<
 }
 
 async function handlePreview(interaction: ChatInputCommandInteraction): Promise<void> {
-  const steamId = (await getLink(interaction.user.id))?.steamId ?? "76561197960435530";
-  await interaction.user.send(await buildPreview(steamId));
-  await interaction.editReply("Sent you a sample alert.");
+  const { id } = interaction.user;
+  const wait = claimPreview(id);
+  if (wait > 0) {
+    await interaction.editReply(`You just did that. Try again in ${wait} seconds.`);
+    return;
+  }
+  const sample = await buildPreview();
+  // Goes where a real alert would, but only in the server it was asked from.
+  const target = (await lostTargets(id)).find((t) => t.guildId === interaction.guildId);
+  if (target) {
+    const ping = { ...sample, content: `<@${id}>`, allowedMentions: { users: [id] } };
+    if (await postInServer(interaction.client, target, id, ping)) {
+      await interaction.editReply(`Posted a sample in <#${target.channelId}>, where your real alerts go.`);
+      return;
+    }
+  }
+  const sent = await interaction.user
+    .send(sample)
+    .then(() => true)
+    .catch(() => false);
+  const reason = target ? `I couldn't post in <#${target.channelId}>, so I` : "I";
+  await interaction.editReply(
+    sent
+      ? `${reason} sent you a sample in DMs.`
+      : "I couldn't DM you, so real alerts won't arrive either. Allow DMs from a server we share, then try again.",
+  );
 }
 
 async function handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {

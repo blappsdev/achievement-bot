@@ -3,6 +3,7 @@
 
 const LINK_RETRY_MS = 10_000;
 const LINK_COOLDOWN_MS = 5 * 60_000;
+const PREVIEW_COOLDOWN_MS = 60_000;
 const MAX_SCANS = 2;
 const MAX_WAITING = 20;
 
@@ -27,6 +28,24 @@ export function claimLink(discordUserId: string): number {
 
 export function startLinkCooldown(discordUserId: string): void {
   linkAllowedAt.set(discordUserId, Date.now() + LINK_COOLDOWN_MS);
+}
+
+const previewAllowedAt = new Map<string, number>();
+
+// Claims a /preview. Returns the seconds to wait if it's too soon.
+export function claimPreview(discordUserId: string): number {
+  const now = Date.now();
+  for (const [id, at] of previewAllowedAt) {
+    if (at <= now) {
+      previewAllowedAt.delete(id);
+    }
+  }
+  const allowedAt = previewAllowedAt.get(discordUserId);
+  if (allowedAt) {
+    return Math.ceil((allowedAt - now) / 1000);
+  }
+  previewAllowedAt.set(discordUserId, now + PREVIEW_COOLDOWN_MS);
+  return 0;
 }
 
 let running = 0;
