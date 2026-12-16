@@ -1,0 +1,74 @@
+# achievement-bot
+
+A Discord bot that DMs you when a Steam game you have at 100% adds new achievements, so you know you've lost your 100%. Anyone can use it: each person links their own Steam profile.
+
+## Commands
+
+- `/link steam:` takes a profile link, a custom URL name or a SteamID64. It finds every game you have at 100% and starts watching them. Running it again with another profile replaces the first one.
+- `/perfect` lists your 100% games, with the ones that lost it at the top.
+- `/unlink` stops the alerts and deletes your data.
+- `/preview` only exists when `ACHIEVEMENT_PREVIEW=1`. It DMs you a sample alert.
+
+Your Steam profile and its **Game details** have to be public. Steam data is public once they are, so the bot doesn't check that a linked profile is yours.
+
+## How it works
+
+- **Finding 100% games**: on `/link`, and every 6 hours after that, the bot reads your library and records the games you've completed. This never sends an alert, so games that lost their 100% before you linked aren't reported.
+- **Spotting new achievements**: every hour it fetches the achievement list of each watched game, once per game however many people have it. If the list has something you didn't have unlocked, it checks your own progress. You only get a DM if a new achievement is really locked for you.
+- **One alert per loss**: after the DM, the game shows as lost and isn't checked again until you get back to 100%, which the next 6-hour scan picks up.
+- **Retired achievements** that can no longer be earned don't count against your 100%.
+- If Steam or Discord fails, or your profile goes private, nothing changes and the next check tries again.
+
+Games borrowed through Steam Families aren't in your library, so they aren't watched.
+
+`GetTopAchievementsForGames` and `GetGameAchievements` aren't in Valve's documentation. If the first stops working, the scan falls back to checking played games one at a time. The hourly check has no fallback for the second.
+
+## Setup
+
+Copy `.env.example` to `.env` and fill it in:
+
+| Variable | Description |
+| --- | --- |
+| `DISCORD_BOT_TOKEN` | Bot token from the Discord Developer Portal. Invite the bot with the `bot` and `applications.commands` scopes. |
+| `STEAM_API_KEY` | From [steamcommunity.com/dev/apikey](https://steamcommunity.com/dev/apikey). One key serves every user. |
+| `DATABASE_URL` | Postgres connection string. The bot creates its tables on startup. |
+
+```bash
+npm install
+npm run dev                                            # needs a reachable DATABASE_URL
+docker compose -f docker-compose.local.yml up --build  # or: bot + throwaway Postgres
+```
+
+To let people add the bot to their own account, enable **User Install** under Installation in the Developer Portal. They don't need to share a server with it to get DMs. `/link` sends a DM straight away and warns if it can't.
+
+### Welcome message
+
+When someone adds the bot, it DMs them a welcome with a **Link Steam** button. Discord reports installs only over HTTP, so this needs a public HTTPS address that forwards `/discord/events` to the bot's port 4100 (change it with `PORT`). Without one, everything else still works.
+
+With Caddy, on the same Docker network:
+
+```
+panicpunch.example.com {
+	reverse_proxy /discord/events achievement-bot:4100
+}
+```
+
+Then, on the app's **Webhooks** page in the Developer Portal, set the endpoint to `https://panicpunch.example.com/discord/events`, turn events on and pick **Application Authorized**. The bot has to be running when you save, because Discord checks the address.
+
+## Deployment
+
+Pushing to `main` builds `ghcr.io/blappsdev/achievement-bot` (tagged `latest` and the short SHA) with GitHub Actions. `docker-compose.snippet.yml` is the service block for the server. It runs next to Planka and uses an `achievements` database on the same Postgres.
+
+## Layout
+
+```
+src/
+  index.ts     entrypoint: env check, DB check, wires commands and the tracker
+  bot.ts       Discord client, Gateway connection/reconnect logging
+  db.ts        Postgres pool
+  steam.ts     Steam Web API calls
+  tracker.ts   tables, library scan, hourly check
+  alert.ts     the "100% lost" DM and its pages
+  commands.ts  slash commands, the welcome message and the /perfect pages
+  webhook.ts   receives Discord's "app added" events and sends the welcome
+```
