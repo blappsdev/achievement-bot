@@ -61,7 +61,7 @@ Then, on the app's **Webhooks** page in the Developer Portal, set the endpoint t
 
 ## Deployment
 
-Pushing to `main` builds `ghcr.io/blappsdev/achievement-bot` (tagged `latest` and the short SHA) with GitHub Actions. `docker-compose.snippet.yml` is the service block for the server. It runs next to Planka and uses an `achievements` database on the same Postgres.
+Pushing to `main` builds `ghcr.io/blappsdev/achievement-bot` (tagged `latest` and the short SHA) with GitHub Actions. `docker-compose.snippet.yml` is an example service block for a server. Give the bot its own database and a Postgres login that can only open that database.
 
 ## Layout
 

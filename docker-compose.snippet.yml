@@ -1,13 +1,8 @@
-# Add this service to /root/planka/docker-compose.yml on the server. It uses
-# its own `achievements` database on the existing Planka Postgres container.
+# Example for running the bot on a server. Put DISCORD_BOT_TOKEN, DATABASE_URL
+# and STEAM_API_KEY in a .env file next to this one (see .env.example).
 
 services:
   achievement-bot:
     image: ghcr.io/blappsdev/achievement-bot:latest
     restart: unless-stopped
-    environment:
-      DISCORD_BOT_TOKEN: ${ACHIEVEMENT_DISCORD_BOT_TOKEN}
-      DATABASE_URL: ${ACHIEVEMENT_DATABASE_URL}
-      STEAM_API_KEY: ${STEAM_API_KEY}
-    depends_on:
-      - postgres
+    env_file: .env
