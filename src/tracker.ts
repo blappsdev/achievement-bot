@@ -57,6 +57,7 @@ export async function ensureTables(): Promise<void> {
       scanned_at timestamptz
     );
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS recent_at timestamptz;
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS fully_scanned boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS perfect_game (
       discord_user_id text NOT NULL REFERENCES steam_link ON DELETE CASCADE,
       app_id integer NOT NULL,
@@ -67,11 +68,21 @@ export async function ensureTables(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS perfect_game_app ON perfect_game (app_id) WHERE lost_at IS NULL;
   `);
+  // First scans the last shutdown cut off. Due right away, not in six hours.
+  await getPool().query("UPDATE steam_link SET scanned_at = NULL WHERE NOT fully_scanned");
 }
 
-export async function getLink(discordUserId: string): Promise<SteamLink | undefined> {
+// fullyScanned is false until the whole library has been looked through once.
+export async function getLink(discordUserId: string): Promise<(SteamLink & { fullyScanned: boolean }) | undefined> {
   const { rows } = await getPool().query("SELECT * FROM steam_link WHERE discord_user_id = $1", [discordUserId]);
-  return rows[0] && { discordUserId, steamId: rows[0].steam_id, name: rows[0].name };
+  return (
+    rows[0] && {
+      discordUserId,
+      steamId: rows[0].steam_id,
+      name: rows[0].name,
+      fullyScanned: rows[0].fully_scanned,
+    }
+  );
 }
 
 export async function setLink(discordUserId: string, profile: SteamProfile): Promise<void> {
@@ -83,7 +94,7 @@ export async function setLink(discordUserId: string, profile: SteamProfile): Pro
   ]);
   await pool.query(
     `INSERT INTO steam_link (discord_user_id, steam_id, name, scanned_at) VALUES ($1, $2, $3, now())
-     ON CONFLICT (discord_user_id) DO UPDATE SET name = excluded.name, scanned_at = now()`,
+     ON CONFLICT (discord_user_id) DO UPDATE SET name = excluded.name, scanned_at = now(), fully_scanned = false`,
     [discordUserId, profile.steamId, profile.name],
   );
 }
@@ -118,12 +129,39 @@ function getLocked(progress: Map<string, number>, current: GameAchievement[]): G
 export async function scanLibrary(link: SteamLink, client?: Client, recentOnly = false): Promise<boolean> {
   const finished: FinishedGame[] = [];
   try {
-    return await withScanSlot(() => runScan(link, recentOnly, finished));
+    const shared = await withScanSlot(() => runScan(link, recentOnly, finished));
+    if (shared && !recentOnly) {
+      const first = await getPool().query(
+        `UPDATE steam_link SET fully_scanned = true
+         WHERE discord_user_id = $1 AND steam_id = $2 AND NOT fully_scanned`,
+        [link.discordUserId, link.steamId],
+      );
+      if (client && first.rowCount) {
+        await sendScanDone(client, link.discordUserId);
+      }
+    }
+    return shared;
   } finally {
     // Also after a scan that broke off: what it recorded won't be found again.
     if (client && finished.length > 0) {
       await celebrate(client, link, finished);
     }
+  }
+}
+
+// Only after someone's first full scan. It can take a while, or finish after a
+// restart, when the reply to /link can't be updated anymore.
+async function sendScanDone(client: Client, discordUserId: string): Promise<void> {
+  try {
+    const count = (await listGames(discordUserId)).filter((g) => !g.lostAt).length;
+    const user = await client.users.fetch(discordUserId);
+    await user.send(
+      count > 0
+        ? `✅ I'm done looking through your library. I'm watching **${count} game${count === 1 ? "" : "s"}** you have at 100%. See them with \`/perfect\`.`
+        : "✅ I'm done looking through your library. You don't have any games at 100% yet, but I'll pick up new ones automatically.",
+    );
+  } catch (err) {
+    console.error(`[scan] can't DM ${discordUserId}: ${err instanceof Error ? err.message : err}`);
   }
 }
 

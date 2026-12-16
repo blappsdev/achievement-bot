@@ -24,6 +24,7 @@ Your Steam profile and its **Game details** have to be public. Steam data is pub
 
 - **Finding 100% games**: on `/link`, and every 6 hours after that, the bot reads your library and records the games you've completed. This never sends a lost alert, so games that lost their 100% before you linked aren't reported.
 - **Spotting new achievements**: every hour it fetches the achievement list of each watched game, once per game however many people have it. If the list has something you didn't have unlocked, it checks your own progress. You only get a DM if a new achievement is really locked for you.
+- **First scan**: you get a DM when the bot has looked through your whole library. If a restart cuts the scan off, it starts again right away.
 - **One alert per loss**: after the DM, the game shows as lost and isn't checked again until you get back to 100%, which the next 6-hour scan picks up.
 - **Posting in servers**: `/share` and `/channel` only work where the bot itself is in the server, because it posts there. If it can't post a lost 100% (the channel is gone, or you left the server), you get the DM instead.
 - **Celebrating**: if you share your new 100% games, the bot checks what you played recently every 30 minutes, so posts don't wait for the 6-hour scan. Games you finished before turning it on are never posted, and one scan posts at most five.

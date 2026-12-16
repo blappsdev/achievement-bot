@@ -92,7 +92,9 @@ export async function renderPerfect(discordUserId: string, customId = "") {
         inline: true,
       },
     );
-  if (shown.length === 0) {
+  if (!link.fullyScanned) {
+    summary.setDescription("🔎 I'm still looking through your library, so more games will show up here.");
+  } else if (shown.length === 0) {
     summary.setDescription(empty);
   }
 
