@@ -2,6 +2,7 @@ import "dotenv/config";
 import { createClient, registerConnectionLogging, startBot } from "./bot.js";
 import { registerCommands } from "./commands.js";
 import { testConnection } from "./db.js";
+import { ensureServerTables } from "./servers.js";
 import { ensureTables, startTracker } from "./tracker.js";
 import { startWebhookServer } from "./webhook.js";
 
@@ -16,6 +17,7 @@ async function main(): Promise<void> {
   // Nothing works without the database, so fail and let Docker restart us.
   await testConnection();
   await ensureTables();
+  await ensureServerTables();
 
   const client = createClient();
   registerConnectionLogging(client);

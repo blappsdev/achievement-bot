@@ -89,11 +89,23 @@ export async function getProfile(steamId: string): Promise<SteamProfile | undefi
   return player && { steamId: player.steamid, name: player.personaname };
 }
 
+interface RawGame {
+  appid: number;
+  name?: string;
+  playtime_forever?: number;
+}
+
+const toOwnedGame = (g: RawGame): OwnedGame => ({
+  appId: g.appid,
+  name: g.name ?? `App ${g.appid}`,
+  minutes: g.playtime_forever ?? 0,
+});
+
 // Undefined when the profile's game details aren't public: Steam answers with
 // an empty object then, not an error.
 export async function getOwnedGames(steamId: string): Promise<OwnedGame[] | undefined> {
   const { response } = await request<{
-    response: { game_count?: number; games?: { appid: number; name?: string; playtime_forever?: number }[] };
+    response: { game_count?: number; games?: RawGame[] };
   }>("IPlayerService/GetOwnedGames/v1", {
     steamid: steamId,
     include_appinfo: "true",
@@ -103,11 +115,17 @@ export async function getOwnedGames(steamId: string): Promise<OwnedGame[] | unde
   if (response.game_count === undefined) {
     return undefined;
   }
-  return (response.games ?? []).map((g) => ({
-    appId: g.appid,
-    name: g.name ?? `App ${g.appid}`,
-    minutes: g.playtime_forever ?? 0,
-  }));
+  return (response.games ?? []).map(toOwnedGame);
+}
+
+// Games played in the last two weeks. Much cheaper than the whole library, and
+// a game has to be played to be finished. Undefined when the profile is private.
+export async function getRecentGames(steamId: string): Promise<OwnedGame[] | undefined> {
+  const { response } = await request<{ response: { total_count?: number; games?: RawGame[] } }>(
+    "IPlayerService/GetRecentlyPlayedGames/v1",
+    { steamid: steamId },
+  );
+  return response.total_count === undefined ? undefined : (response.games ?? []).map(toOwnedGame);
 }
 
 // Games that look 100% complete, checked in bulk. Each one still has to be
@@ -144,13 +162,13 @@ export async function findCompleteCandidates(steamId: string, games: OwnedGame[]
   return games.filter((g) => complete.has(g.appId));
 }
 
-// The player's live state, achievement id -> unlocked. Undefined when the game
-// has no achievements. Throws a 403 SteamError when game details are private.
-export async function getPlayerAchievements(steamId: string, appId: number): Promise<Map<string, boolean> | undefined> {
+// The player's live state, achievement id -> when it was unlocked (unix
+// seconds), or 0 while it's locked. Undefined when the game has no achievements. Throws a 403 SteamError when game details are private.
+export async function getPlayerAchievements(steamId: string, appId: number): Promise<Map<string, number> | undefined> {
   let body;
   try {
     body = await request<{
-      playerstats: { success: boolean; achievements?: { apiname: string; achieved: number }[] };
+      playerstats: { success: boolean; achievements?: { apiname: string; achieved: number; unlocktime?: number }[] };
     }>("ISteamUserStats/GetPlayerAchievements/v1", { steamid: steamId, appid: String(appId) });
   } catch (err) {
     if (err instanceof SteamError && err.status === 400) {
@@ -162,7 +180,7 @@ export async function getPlayerAchievements(steamId: string, appId: number): Pro
   if (!body.playerstats.success || !achievements?.length) {
     return undefined;
   }
-  return new Map(achievements.map((a) => [a.apiname.toLowerCase(), a.achieved === 1]));
+  return new Map(achievements.map((a) => [a.apiname.toLowerCase(), a.achieved === 1 ? a.unlocktime || 1 : 0]));
 }
 
 // The game's current achievement list, without retired ("archived") ones.

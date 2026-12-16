@@ -1,7 +1,9 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
+import { fmt, formatPlaytime } from "./format.js";
 import { getArtwork, getGameAchievements } from "./steam.js";
 
 const ALERT_COLOR = 0xe5484d;
+const PERFECT_COLOR = 0xf5c542;
 const PREVIEW_APP = 620;
 
 function progressBar(unlocked: number, total: number): string {
@@ -43,6 +45,49 @@ export async function buildAlert(appId: number, gameName: string, steamId: strin
       .setURL(`https://steamcommunity.com/app/${appId}/guides/`),
   );
   return { embeds: [embed], components: [row] };
+}
+
+export interface FinishedGame {
+  appId: number;
+  name: string;
+  minutes: number;
+  achievements: number;
+  finishedAt: Date;
+  // They had it at 100% before, then it added achievements.
+  regained: boolean;
+}
+
+// Posted in a server. The name shows up as a mention, but the client's default
+// allowedMentions keeps it from pinging.
+export async function buildCelebration(discordUserId: string, steamId: string, game: FinishedGame, perfectCount: number) {
+  const banner = (await getArtwork([game.appId])).get(game.appId)?.banner;
+  const playtime = game.minutes ? `  ·  ⏱️ ${formatPlaytime(game.minutes)}` : "";
+  const embed = new EmbedBuilder()
+    .setColor(PERFECT_COLOR)
+    .setAuthor({ name: "🏆 Steam · 100% complete" })
+    .setTitle(game.name.slice(0, 256))
+    .setURL(`https://store.steampowered.com/app/${game.appId}`)
+    .setDescription(
+      `⭐ **${fmt(game.achievements)}** achievement${game.achievements === 1 ? "" : "s"}${playtime}\n🏆 ${fmt(perfectCount)} perfect game${perfectCount === 1 ? "" : "s"} in total`,
+    )
+    .setTimestamp(game.finishedAt);
+  if (banner) {
+    embed.setImage(banner);
+  }
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setStyle(ButtonStyle.Link)
+      .setLabel("See the achievements")
+      .setEmoji("🏆")
+      .setURL(`https://steamcommunity.com/profiles/${steamId}/stats/${game.appId}/achievements`),
+  );
+  return {
+    content: game.regained
+      ? `🎉 <@${discordUserId}> got a game back to 100%!`
+      : `🎉 <@${discordUserId}> just finished a game at 100%!`,
+    embeds: [embed],
+    components: [row],
+  };
 }
 
 export async function buildPreview(steamId: string) {

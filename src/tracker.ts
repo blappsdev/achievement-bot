@@ -1,13 +1,15 @@
 import { type Client, DiscordAPIError } from "discord.js";
-import { buildAlert } from "./alert.js";
+import { buildAlert, buildCelebration, type FinishedGame } from "./alert.js";
 import { getPool } from "./db.js";
 import { withScanSlot } from "./limits.js";
+import { lostTargets, perfectTargets, postInServer } from "./servers.js";
 import {
   findCompleteCandidates,
   type GameAchievement,
   getGameAchievements,
   getOwnedGames,
   getPlayerAchievements,
+  getRecentGames,
   isRateLimit,
   pace,
   type SteamProfile,
@@ -18,6 +20,11 @@ const CHECK_MS = 60 * 60_000;
 // How often each library is rescanned for newly completed games.
 const RESCAN_HOURS = 6;
 const RESCAN_TICK_MS = 10 * 60_000;
+// People who share their 100% games in a server get a quick look at what they
+// played lately, so the post doesn't come hours late.
+const RECENT_CHECK_MINUTES = 30;
+// One person finishing lots of games at once shouldn't flood a channel.
+const MAX_POSTS_PER_SCAN = 5;
 // Ceilings per person, so one giant library can't use up the Steam key's daily
 // requests. The most played games go first.
 const MAX_LIBRARY = 10_000;
@@ -49,6 +56,7 @@ export async function ensureTables(): Promise<void> {
       name text NOT NULL,
       scanned_at timestamptz
     );
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS recent_at timestamptz;
     CREATE TABLE IF NOT EXISTS perfect_game (
       discord_user_id text NOT NULL REFERENCES steam_link ON DELETE CASCADE,
       app_id integer NOT NULL,
@@ -95,31 +103,41 @@ export async function listGames(discordUserId: string): Promise<TrackedGame[]> {
   return rows.map((r) => ({ appId: r.app_id, name: r.name, total: r.total, lostAt: r.lost_at }));
 }
 
-const unlockedIds = (progress: Map<string, boolean>) => [...progress].filter(([, done]) => done).map(([id]) => id);
+const unlockedIds = (progress: Map<string, number>) => [...progress].filter(([, at]) => at > 0).map(([id]) => id);
 
 // Locked achievements that still exist in the game. Retired ones can't be
 // earned, so they don't count against 100%.
-function getLocked(progress: Map<string, boolean>, current: GameAchievement[]): GameAchievement[] {
-  return current.filter((a) => progress.get(a.id) === false);
+function getLocked(progress: Map<string, number>, current: GameAchievement[]): GameAchievement[] {
+  return current.filter((a) => progress.get(a.id) === 0);
 }
 
 // Finds games the player has at 100% that aren't tracked yet (or that they've
-// completed again) and records them. Never notifies. Returns false when the
-// profile's game details are private.
-export function scanLibrary(link: SteamLink): Promise<boolean> {
-  return withScanSlot(() => runScan(link));
+// completed again) and records them. With a client, the ones finished since
+// the player turned celebrating on are posted in their servers. Returns false
+// when the profile's game details are private.
+export async function scanLibrary(link: SteamLink, client?: Client, recentOnly = false): Promise<boolean> {
+  const finished: FinishedGame[] = [];
+  try {
+    return await withScanSlot(() => runScan(link, recentOnly, finished));
+  } finally {
+    // Also after a scan that broke off: what it recorded won't be found again.
+    if (client && finished.length > 0) {
+      await celebrate(client, link, finished);
+    }
+  }
 }
 
-async function runScan(link: SteamLink): Promise<boolean> {
+async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedGame[]): Promise<boolean> {
   const pool = getPool();
-  const games = await getOwnedGames(link.steamId);
+  const games = await (recentOnly ? getRecentGames : getOwnedGames)(link.steamId);
   if (!games) {
     return false;
   }
-  const { rows } = await pool.query("SELECT app_id FROM perfect_game WHERE discord_user_id = $1 AND lost_at IS NULL", [
+  const { rows } = await pool.query("SELECT app_id, lost_at FROM perfect_game WHERE discord_user_id = $1", [
     link.discordUserId,
   ]);
-  const tracked = new Set(rows.map((r) => r.app_id as number));
+  const tracked = new Set(rows.filter((r) => !r.lost_at).map((r) => r.app_id as number));
+  const lost = new Set(rows.filter((r) => r.lost_at).map((r) => r.app_id as number));
   const candidates = await findCompleteCandidates(
     link.steamId,
     games
@@ -133,14 +151,24 @@ async function runScan(link: SteamLink): Promise<boolean> {
       const progress = await getPlayerAchievements(link.steamId, game.appId);
       if (progress && (await isComplete(progress, game.appId))) {
         // Selecting from steam_link drops the row if the user unlinked or
-        // switched accounts mid-scan.
-        await pool.query(
+        // switched accounts mid-scan. Nothing changes if another scan got here
+        // first, so a game is never celebrated twice.
+        const saved = await pool.query(
           `INSERT INTO perfect_game (discord_user_id, app_id, name, achievements)
            SELECT discord_user_id, $3, $4, $5 FROM steam_link WHERE discord_user_id = $1 AND steam_id = $2
            ON CONFLICT (discord_user_id, app_id)
-           DO UPDATE SET name = excluded.name, achievements = excluded.achievements, lost_at = NULL`,
+           DO UPDATE SET name = excluded.name, achievements = excluded.achievements, lost_at = NULL
+           WHERE perfect_game.lost_at IS NOT NULL`,
           [link.discordUserId, link.steamId, game.appId, game.name, unlockedIds(progress)],
         );
+        if (saved.rowCount) {
+          finished.push({
+            ...game,
+            achievements: unlockedIds(progress).length,
+            finishedAt: new Date(Math.max(...progress.values()) * 1000),
+            regained: lost.has(game.appId),
+          });
+        }
       }
     } catch (err) {
       if (isRateLimit(err)) {
@@ -153,7 +181,26 @@ async function runScan(link: SteamLink): Promise<boolean> {
   return true;
 }
 
-async function isComplete(progress: Map<string, boolean>, appId: number): Promise<boolean> {
+async function celebrate(client: Client, link: SteamLink, finished: FinishedGame[]): Promise<void> {
+  const newestFirst = [...finished].sort((a, b) => b.finishedAt.getTime() - a.finishedAt.getTime());
+  for (const game of newestFirst.slice(0, MAX_POSTS_PER_SCAN).reverse()) {
+    try {
+      const targets = await perfectTargets(link.discordUserId, game.finishedAt);
+      if (targets.length === 0) {
+        continue;
+      }
+      const count = (await listGames(link.discordUserId)).filter((g) => !g.lostAt).length;
+      const message = await buildCelebration(link.discordUserId, link.steamId, game, count);
+      for (const target of targets) {
+        await postInServer(client, target, link.discordUserId, message, "🎉");
+      }
+    } catch (err) {
+      console.error(`[celebrate] ${link.steamId} app ${game.appId}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+}
+
+async function isComplete(progress: Map<string, number>, appId: number): Promise<boolean> {
   if ([...progress.values()].every(Boolean)) {
     return true;
   }
@@ -238,9 +285,22 @@ async function checkPlayer(client: Client, appId: number, row: PerfectRow, curre
     return;
   }
 
+  const alert = await buildAlert(appId, row.name, row.steam_id, unlocked.length, locked.length);
+  let posted = false;
+  for (const target of await lostTargets(row.discord_user_id)) {
+    const ping = {
+      ...alert,
+      content: `<@${row.discord_user_id}>`,
+      allowedMentions: { users: [row.discord_user_id] },
+    };
+    posted = (await postInServer(client, target, row.discord_user_id, ping)) || posted;
+  }
   try {
-    const user = await client.users.fetch(row.discord_user_id);
-    await user.send(await buildAlert(appId, row.name, row.steam_id, unlocked.length, locked.length));
+    // Also when every channel failed: an alert should never just disappear.
+    if (!posted) {
+      const user = await client.users.fetch(row.discord_user_id);
+      await user.send(alert);
+    }
   } catch (err) {
     if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
       throw err;
@@ -253,7 +313,7 @@ async function checkPlayer(client: Client, appId: number, row: PerfectRow, curre
   ]);
 }
 
-async function rescanLibraries(): Promise<void> {
+async function rescanLibraries(client: Client): Promise<void> {
   const pool = getPool();
   const { rows } = await pool.query(
     `SELECT discord_user_id, steam_id, name FROM steam_link
@@ -265,9 +325,32 @@ async function rescanLibraries(): Promise<void> {
     // Stamped first, so one broken profile can't be retried every tick.
     await pool.query("UPDATE steam_link SET scanned_at = now() WHERE discord_user_id = $1", [row.discord_user_id]);
     try {
-      await scanLibrary({ discordUserId: row.discord_user_id, steamId: row.steam_id, name: row.name });
+      await scanLibrary({ discordUserId: row.discord_user_id, steamId: row.steam_id, name: row.name }, client);
     } catch (err) {
       console.error(`[scan] ${row.steam_id}: ${err instanceof Error ? err.message : err}`);
+      if (isRateLimit(err)) {
+        return;
+      }
+    }
+  }
+}
+
+// Two requests per person, only for people who share their 100% games.
+export async function checkRecentGames(client: Client): Promise<void> {
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `SELECT discord_user_id, steam_id, name FROM steam_link l
+     WHERE (recent_at IS NULL OR recent_at < now() - make_interval(mins => $1))
+       AND EXISTS (SELECT 1 FROM server_share s WHERE s.discord_user_id = l.discord_user_id AND s.perfect_since IS NOT NULL)
+     ORDER BY recent_at NULLS FIRST`,
+    [RECENT_CHECK_MINUTES],
+  );
+  for (const row of rows) {
+    await pool.query("UPDATE steam_link SET recent_at = now() WHERE discord_user_id = $1", [row.discord_user_id]);
+    try {
+      await scanLibrary({ discordUserId: row.discord_user_id, steamId: row.steam_id, name: row.name }, client, true);
+    } catch (err) {
+      console.error(`[recent] ${row.steam_id}: ${err instanceof Error ? err.message : err}`);
       if (isRateLimit(err)) {
         return;
       }
@@ -298,5 +381,6 @@ function every(ms: number, name: string, task: () => Promise<void>): void {
 
 export function startTracker(client: Client): void {
   every(CHECK_MS, "check", () => checkGames(client));
-  every(RESCAN_TICK_MS, "scan", rescanLibraries);
+  every(RESCAN_TICK_MS, "scan", () => rescanLibraries(client));
+  every(RESCAN_TICK_MS, "recent", () => checkRecentGames(client));
 }

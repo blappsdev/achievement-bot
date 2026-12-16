@@ -1,4 +1,5 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
+import { fmt, formatPlaytime } from "./format.js";
 import { getArtwork, getOwnedGames } from "./steam.js";
 import { getLink, listGames, type TrackedGame } from "./tracker.js";
 
@@ -35,17 +36,6 @@ function pick(games: TrackedGame[], view: View, minutes: Map<number, number>): T
 const PLAYTIME_TTL_MS = 5 * 60_000;
 const MAX_CACHED = 50;
 const playtimes = new Map<string, { minutes: Map<number, number>; until: number }>();
-
-const fmt = (n: number) => n.toLocaleString("en-US");
-
-// Like Steam: one decimal under 100 hours, none above.
-function formatPlaytime(minutes: number): string {
-  const hours = minutes / 60;
-  if (hours < 1) {
-    return `${minutes} min`;
-  }
-  return `${hours < 100 ? Number(hours.toFixed(1)) : fmt(Math.round(hours))} h`;
-}
 
 // Kept for a few minutes, so flipping through pages doesn't ask Steam for the
 // whole library each time. Empty if Steam doesn't answer or the

@@ -3,6 +3,7 @@ import {
   ApplicationIntegrationType,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
   type ChatInputCommandInteraction,
   type Client,
   EmbedBuilder,
@@ -11,13 +12,24 @@ import {
   MessageFlags,
   ModalBuilder,
   type ModalSubmitInteraction,
+  PermissionFlagsBits,
   SlashCommandBuilder,
   TextInputBuilder,
+  type TextChannel,
   TextInputStyle,
 } from "discord.js";
 import { buildPreview } from "./alert.js";
 import { claimLink, scansAreFull, startLinkCooldown } from "./limits.js";
 import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
+import {
+  buildChannelIntro,
+  getServerChannel,
+  missingPermissions,
+  removeServer,
+  renderShare,
+  SHARE_PREFIX,
+  setServerChannel,
+} from "./servers.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
 import { getLink, listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
 
@@ -28,7 +40,7 @@ const PERFECT_COLOR = 0x66c0f4;
 const PRIVATE_HELP =
   "Steam isn't sharing that profile's games. In [privacy settings](https://steamcommunity.com/my/edit/settings), set **My profile** and **Game details** to **Public**, then run `/link` again.";
 
-export const COMMANDS = [
+const PERSONAL_COMMANDS = [
   new SlashCommandBuilder()
     .setName("link")
     .setDescription("Link your Steam profile and watch every game you have at 100%")
@@ -48,6 +60,35 @@ export const COMMANDS = [
     .setContexts(InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel)
     .toJSON(),
 );
+
+// Only where the bot itself is in the server, since it has to post there.
+const SERVER_COMMANDS = [
+  new SlashCommandBuilder().setName("share").setDescription("Choose what I post about you in this server"),
+  new SlashCommandBuilder()
+    .setName("channel")
+    .setDescription("Pick where achievement posts go in this server")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub
+        .setName("set")
+        .setDescription("Post in this channel")
+        .addChannelOption((option) =>
+          option
+            .setName("channel")
+            .setDescription("Where to post")
+            .addChannelTypes(ChannelType.GuildText)
+            .setRequired(true),
+        ),
+    )
+    .addSubcommand((sub) => sub.setName("off").setDescription("Stop all achievement posts in this server")),
+].map((command) =>
+  command
+    .setIntegrationTypes(ApplicationIntegrationType.GuildInstall)
+    .setContexts(InteractionContextType.Guild)
+    .toJSON(),
+);
+
+export const COMMANDS = [...PERSONAL_COMMANDS, ...SERVER_COMMANDS];
 
 export function buildWelcomeMessage() {
   const embed = new EmbedBuilder()
@@ -127,14 +168,48 @@ async function handleLink(
 
   let status;
   try {
-    await scanLibrary({ discordUserId: interaction.user.id, steamId: profile.steamId, name: profile.name });
+    await scanLibrary(
+      { discordUserId: interaction.user.id, steamId: profile.steamId, name: profile.name },
+      interaction.client,
+    );
     const count = (await listGames(interaction.user.id)).filter((g) => !g.lostAt).length;
     status = `Watching **${count} game${count === 1 ? "" : "s"}** at 100%. New ones are picked up automatically. See them with \`/perfect\`.`;
   } catch (err) {
     console.error(`[scan] first scan of ${profile.steamId}: ${err instanceof Error ? err.message : err}`);
     status = "Steam had trouble partway through, so I'll finish looking for your 100% games in a few hours.";
   }
-  await interaction.editReply(`🔗 Linked to **${profile.name}**. ${status}${dmWarning}`);
+  const channelId = interaction.guildId ? await getServerChannel(interaction.guildId) : undefined;
+  const shareHint = channelId ? `\n\nWant posts in <#${channelId}> too? Use \`/share\`.` : "";
+  await interaction.editReply(`🔗 Linked to **${profile.name}**. ${status}${shareHint}${dmWarning}`);
+}
+
+async function handleChannel(interaction: ChatInputCommandInteraction): Promise<void> {
+  const guildId = interaction.guildId!;
+  if (interaction.options.getSubcommand() === "off") {
+    await interaction.editReply(
+      (await removeServer(guildId))
+        ? "Done. I won't post in this server anymore, and everyone's `/share` choices here are deleted. Alerts go to DMs again."
+        : "No channel is set in this server.",
+    );
+    return;
+  }
+  const { id } = interaction.options.getChannel("channel", true);
+  const channel = (await interaction.guild?.channels.fetch(id).catch(() => null)) as TextChannel | null | undefined;
+  if (!channel) {
+    await interaction.editReply("I can't see that channel. Give me the **View Channel** permission there and try again.");
+    return;
+  }
+  const missing = missingPermissions(channel);
+  if (missing.length > 0) {
+    await interaction.editReply(`I can't post in <#${id}> yet. I'm missing: **${missing.join("**, **")}**.`);
+    return;
+  }
+  const changed = (await getServerChannel(guildId)) !== id;
+  await setServerChannel(guildId, id);
+  if (changed) {
+    await channel.send(buildChannelIntro());
+  }
+  await interaction.editReply(`Achievement posts go to <#${id}> now. Members choose what to share with \`/share\`.`);
 }
 
 async function handlePreview(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -157,6 +232,11 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
           : "You don't have a Steam profile linked.",
       );
       return;
+    case "share":
+      await interaction.editReply(await renderShare(interaction.guildId!, interaction.user.id));
+      return;
+    case "channel":
+      return handleChannel(interaction);
     case "preview":
       return handlePreview(interaction);
   }
@@ -172,11 +252,20 @@ export function registerCommands(client: Client): void {
     }
   });
 
+  // Fires when the bot is removed, not during Discord outages.
+  client.on(Events.GuildDelete, (guild) => {
+    removeServer(guild.id).catch((err) => {
+      console.error(`[servers] cleanup of ${guild.id} failed: ${err instanceof Error ? err.message : err}`);
+    });
+  });
+
   client.on(Events.InteractionCreate, async (interaction) => {
     const isPage = interaction.isButton() && interaction.customId.startsWith(`${PERFECT_PREFIX}:`);
+    const isShare =
+      interaction.isButton() && interaction.guildId !== null && interaction.customId.startsWith(`${SHARE_PREFIX}:`);
     const isLinkButton = interaction.isButton() && interaction.customId === LINK_BUTTON;
     const isLinkModal = interaction.isModalSubmit() && interaction.customId === LINK_MODAL;
-    if (!interaction.isChatInputCommand() && !isPage && !isLinkButton && !isLinkModal) {
+    if (!interaction.isChatInputCommand() && !isPage && !isShare && !isLinkButton && !isLinkModal) {
       return;
     }
     try {
@@ -196,7 +285,11 @@ export function registerCommands(client: Client): void {
         await handleCommand(interaction);
       } else {
         await interaction.deferUpdate();
-        await interaction.editReply(await renderPerfect(interaction.user.id, interaction.customId));
+        await interaction.editReply(
+          isShare
+            ? await renderShare(interaction.guildId!, interaction.user.id, interaction.customId)
+            : await renderPerfect(interaction.user.id, interaction.customId),
+        );
       }
     } catch (err) {
       console.error(`[commands] interaction failed: ${err instanceof Error ? err.message : err}`);
