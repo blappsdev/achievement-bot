@@ -2,7 +2,7 @@
 
 A Discord bot that DMs you when a Steam game you have at 100% adds new achievements, so you know you've lost your 100%. Anyone can use it: each person links their own Steam profile.
 
-[Add it to Discord](https://discord.com/oauth2/authorize?client_id=1582826463919341630) or [join the support server](https://discord.gg/8yNhbj2ebN).
+[Add it to Discord](https://discord.com/oauth2/authorize?client_id=1582826463919341630) or [join the support server](https://discord.gg/q7Xn47UC44).
 
 ![A lost 100% alert and a new 100% post](docs/messages.png)
 ![The /perfect list and the /share settings](docs/perfect-and-share.png)
