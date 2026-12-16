@@ -24,17 +24,12 @@ export interface SteamProfile {
 export interface OwnedGame {
   appId: number;
   name: string;
-  played: boolean;
+  minutes: number;
 }
 
 export interface GameAchievement {
   // Lowercased, so ids from different endpoints always match.
   id: string;
-  name: string;
-  description: string;
-  icon?: string;
-  // Share of players who have it, like "2.3".
-  percent?: string;
 }
 
 export const pace = () => new Promise<void>((resolve) => setTimeout(resolve, PACE_MS));
@@ -111,7 +106,7 @@ export async function getOwnedGames(steamId: string): Promise<OwnedGame[] | unde
   return (response.games ?? []).map((g) => ({
     appId: g.appid,
     name: g.name ?? `App ${g.appid}`,
-    played: (g.playtime_forever ?? 0) > 0,
+    minutes: g.playtime_forever ?? 0,
   }));
 }
 
@@ -140,7 +135,7 @@ export async function findCompleteCandidates(steamId: string, games: OwnedGame[]
       // checking every played game one by one, which is slower but documented.
       if (err instanceof SteamError && [400, 401, 403, 404, 405].includes(err.status)) {
         console.warn(`[steam] ${err.message}; checking played games one by one`);
-        return games.filter((g) => g.played);
+        return games.filter((g) => g.minutes > 0);
       }
       throw err;
     }
@@ -171,16 +166,13 @@ export async function getPlayerAchievements(steamId: string, appId: number): Pro
 }
 
 // The game's current achievement list, without retired ("archived") ones.
-// Public, no key needed. Empty when the game has none.
+// Public, no key needed. Empty when the game has none, and also when
+// `language` is left out, so it has to stay.
 export async function getGameAchievements(appId: number): Promise<GameAchievement[]> {
   const { response } = await request<{
     response: {
       achievements?: {
         internal_name: string;
-        localized_name?: string;
-        localized_desc?: string;
-        icon?: string;
-        player_percent_unlocked?: string;
         archived?: boolean;
       }[];
     };
@@ -189,25 +181,47 @@ export async function getGameAchievements(appId: number): Promise<GameAchievemen
     .filter((a) => !a.archived)
     .map((a) => ({
       id: a.internal_name.toLowerCase(),
-      name: a.localized_name || a.internal_name,
-      description: a.localized_desc ?? "",
-      icon: a.icon
-        ? `https://cdn.fastly.steamstatic.com/steamcommunity/public/images/apps/${appId}/${a.icon}`
-        : undefined,
-      percent: a.player_percent_unlocked,
     }));
 }
 
-// The store's banner for a game. Newer games have a hash in the address, so it
-// has to be looked up. Alerts go out without it if the store doesn't answer.
-export async function getHeaderImage(appId: number): Promise<string | undefined> {
-  try {
-    const res = await fetch(`https://store.steampowered.com/api/appdetails?appids=${appId}&filters=basic`, {
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    const body = (await res.json()) as Record<string, { data?: { header_image?: string } }> | null;
-    return body?.[appId]?.data?.header_image;
-  } catch {
-    return undefined;
+// Store artwork for up to a page of games. Newer games have a hash in the
+// address, so it has to be looked up. Messages go out without pictures if the
+// store doesn't answer.
+export async function getArtwork(appIds: number[]): Promise<Map<number, { banner?: string; cover?: string }>> {
+  const artwork = new Map<number, { banner?: string; cover?: string }>();
+  if (appIds.length === 0) {
+    return artwork;
   }
+  try {
+    const { response } = await request<{
+      response: {
+        store_items?: {
+          appid?: number;
+          assets?: { asset_url_format?: string; header?: string; library_capsule?: string };
+        }[];
+      };
+    }>(
+      "IStoreBrowseService/GetItems/v1",
+      {
+        input_json: JSON.stringify({
+          ids: appIds.map((appid) => ({ appid })),
+          context: { language: "english", country_code: "US" },
+          data_request: { include_assets: true },
+        }),
+      },
+      { keyless: true },
+    );
+    for (const { appid, assets } of response.store_items ?? []) {
+      const format = assets?.asset_url_format;
+      if (!appid || !format) {
+        continue;
+      }
+      const url = (file?: string) =>
+        file && `https://shared.akamai.steamstatic.com/store_item_assets/${format.replace("${FILENAME}", file)}`;
+      artwork.set(appid, { banner: url(assets.header), cover: url(assets.library_capsule) });
+    }
+  } catch (err) {
+    console.warn(`[steam] no artwork: ${err instanceof Error ? err.message : err}`);
+  }
+  return artwork;
 }

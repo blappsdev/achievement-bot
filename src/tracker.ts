@@ -1,5 +1,5 @@
 import { type Client, DiscordAPIError } from "discord.js";
-import { ensureAlertTable, sendAlert } from "./alert.js";
+import { buildAlert } from "./alert.js";
 import { getPool } from "./db.js";
 import {
   findCompleteCandidates,
@@ -54,7 +54,6 @@ export async function ensureTables(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS perfect_game_app ON perfect_game (app_id) WHERE lost_at IS NULL;
   `);
-  await ensureAlertTable();
 }
 
 export async function getLink(discordUserId: string): Promise<SteamLink | undefined> {
@@ -178,6 +177,11 @@ export async function checkGames(client: Client): Promise<void> {
 
 async function checkGame(client: Client, appId: number): Promise<void> {
   const current = await getGameAchievements(appId);
+  if (current.length === 0) {
+    // Every watched game has achievements, so this is Steam misbehaving.
+    console.warn(`[check] app ${appId}: Steam returned no achievements`);
+    return;
+  }
   const { rows } = await getPool().query(
     `SELECT g.discord_user_id, l.steam_id, g.name, g.achievements
      FROM perfect_game g JOIN steam_link l USING (discord_user_id)
@@ -223,7 +227,8 @@ async function checkPlayer(client: Client, appId: number, row: PerfectRow, curre
   }
 
   try {
-    await sendAlert(client, row.discord_user_id, row.steam_id, appId, row.name, unlocked.length, locked);
+    const user = await client.users.fetch(row.discord_user_id);
+    await user.send(await buildAlert(appId, row.name, row.steam_id, unlocked.length, locked.length));
   } catch (err) {
     if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
       throw err;

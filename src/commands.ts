@@ -2,7 +2,6 @@ import {
   ActionRowBuilder,
   ApplicationIntegrationType,
   ButtonBuilder,
-  type ButtonInteraction,
   ButtonStyle,
   type ChatInputCommandInteraction,
   type Client,
@@ -16,15 +15,14 @@ import {
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
-import { ALERT_PREFIX, buildPreview, renderAlertPage } from "./alert.js";
+import { buildPreview } from "./alert.js";
+import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
 import { getLink, listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
 
-const PAGE_PREFIX = "perfect";
 const LINK_BUTTON = "link";
 const LINK_MODAL = "linkmodal";
 const LINK_INPUT = "steam";
-const PAGE_SIZE = 20;
 const PERFECT_COLOR = 0x66c0f4;
 const PRIVATE_HELP =
   "Steam isn't sharing that profile's games. In [privacy settings](https://steamcommunity.com/my/edit/settings), set **My profile** and **Game details** to **Public**, then run `/link` again.";
@@ -128,60 +126,10 @@ async function handleLink(
   await interaction.editReply(`🔗 Linked to **${profile.name}**. ${status}${dmWarning}`);
 }
 
-async function renderGames(discordUserId: string, requestedPage: number) {
-  const link = await getLink(discordUserId);
-  if (!link) {
-    return { content: "Link your Steam profile first with `/link`.", embeds: [], components: [] };
-  }
-  const games = await listGames(discordUserId);
-  const lost = games.filter((g) => g.lostAt).length;
-  const pageCount = Math.max(1, Math.ceil(games.length / PAGE_SIZE));
-  const page = Math.min(Math.max(0, requestedPage), pageCount - 1);
-  const lines = games.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map((g) => {
-    const url = `https://steamcommunity.com/profiles/${link.steamId}/stats/${g.appId}/achievements`;
-    const name = `[${g.name.replace(/[[\]]/g, "").slice(0, 80)}](${url})`;
-    return g.lostAt
-      ? `💔 ${name} · lost <t:${Math.floor(g.lostAt.getTime() / 1000)}:R>`
-      : `🏆 ${name} · ${g.total}`;
-  });
-  const embed = new EmbedBuilder()
-    .setColor(PERFECT_COLOR)
-    .setAuthor({ name: "🏆 Steam · Your 100% games" })
-    .setTitle(link.name)
-    .setDescription(lines.join("\n") || "No 100% games found yet. I look again every 6 hours.")
-    .setFooter({ text: `Page ${page + 1}/${pageCount} · ${games.length - lost} at 100% · ${lost} lost` });
-  const nav = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`${PAGE_PREFIX}:${page - 1}`)
-      .setEmoji("◀️")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(page === 0),
-    new ButtonBuilder()
-      .setCustomId(`${PAGE_PREFIX}:${page + 1}`)
-      .setEmoji("▶️")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(page >= pageCount - 1),
-  );
-  return { content: "", embeds: [embed], components: pageCount > 1 ? [nav] : [] };
-}
-
-async function previewSteamId(discordUserId: string): Promise<string> {
-  return (await getLink(discordUserId))?.steamId ?? "76561197960435530";
-}
-
 async function handlePreview(interaction: ChatInputCommandInteraction): Promise<void> {
-  await interaction.user.send(await buildPreview(await previewSteamId(interaction.user.id)));
+  const steamId = (await getLink(interaction.user.id))?.steamId ?? "76561197960435530";
+  await interaction.user.send(await buildPreview(steamId));
   await interaction.editReply("Sent you a sample alert.");
-}
-
-async function handleAlertPage(interaction: ButtonInteraction): Promise<void> {
-  const { customId, user } = interaction;
-  const message = await renderAlertPage(customId, user.id, await previewSteamId(user.id));
-  if (message) {
-    await interaction.editReply(message);
-  } else {
-    await interaction.followUp({ content: "That alert is from a profile you've unlinked.", flags: MessageFlags.Ephemeral });
-  }
 }
 
 async function handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -189,7 +137,7 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
     case "link":
       return handleLink(interaction, interaction.options.getString("steam", true));
     case "perfect":
-      await interaction.editReply(await renderGames(interaction.user.id, 0));
+      await interaction.editReply(await renderPerfect(interaction.user.id));
       return;
     case "unlink":
       await interaction.editReply(
@@ -214,11 +162,10 @@ export function registerCommands(client: Client): void {
   });
 
   client.on(Events.InteractionCreate, async (interaction) => {
-    const isPage = interaction.isButton() && interaction.customId.startsWith(`${PAGE_PREFIX}:`);
-    const isAlertPage = interaction.isButton() && interaction.customId.startsWith(`${ALERT_PREFIX}:`);
+    const isPage = interaction.isButton() && interaction.customId.startsWith(`${PERFECT_PREFIX}:`);
     const isLinkButton = interaction.isButton() && interaction.customId === LINK_BUTTON;
     const isLinkModal = interaction.isModalSubmit() && interaction.customId === LINK_MODAL;
-    if (!interaction.isChatInputCommand() && !isPage && !isAlertPage && !isLinkButton && !isLinkModal) {
+    if (!interaction.isChatInputCommand() && !isPage && !isLinkButton && !isLinkModal) {
       return;
     }
     try {
@@ -232,19 +179,13 @@ export function registerCommands(client: Client): void {
         await handleLink(interaction, interaction.fields.getTextInputValue(LINK_INPUT));
         return;
       }
-      if (isAlertPage) {
-        await interaction.deferUpdate();
-        await handleAlertPage(interaction);
-        return;
-      }
       // Acknowledged first: Discord drops interactions after 3 seconds.
       if (interaction.isChatInputCommand()) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         await handleCommand(interaction);
       } else {
         await interaction.deferUpdate();
-        const page = Number(interaction.customId.split(":")[1]) || 0;
-        await interaction.editReply(await renderGames(interaction.user.id, page));
+        await interaction.editReply(await renderPerfect(interaction.user.id, interaction.customId));
       }
     } catch (err) {
       console.error(`[commands] interaction failed: ${err instanceof Error ? err.message : err}`);

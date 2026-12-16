@@ -5,7 +5,7 @@ A Discord bot that DMs you when a Steam game you have at 100% adds new achieveme
 ## Commands
 
 - `/link steam:` takes a profile link, a custom URL name or a SteamID64. It finds every game you have at 100% and starts watching them. Running it again with another profile replaces the first one.
-- `/perfect` lists your 100% games, with the ones that lost it at the top.
+- `/perfect` shows your 100% games with their cover art and playtime, five to a page. Tabs sort them by name, achievement count or playtime, or show the ones that lost their 100%.
 - `/unlink` stops the alerts and deletes your data.
 - `/preview` only exists when `ACHIEVEMENT_PREVIEW=1`. It DMs you a sample alert.
 
@@ -21,7 +21,7 @@ Your Steam profile and its **Game details** have to be public. Steam data is pub
 
 Games borrowed through Steam Families aren't in your library, so they aren't watched.
 
-`GetTopAchievementsForGames` and `GetGameAchievements` aren't in Valve's documentation. If the first stops working, the scan falls back to checking played games one at a time. The hourly check has no fallback for the second.
+`GetTopAchievementsForGames`, `GetGameAchievements` and `GetItems` (game artwork) aren't in Valve's documentation. If the first stops working, the scan falls back to checking played games one at a time. The hourly check has no fallback for the second. Without the third, messages just have no game art.
 
 ## Setup
 
@@ -68,7 +68,8 @@ src/
   db.ts        Postgres pool
   steam.ts     Steam Web API calls
   tracker.ts   tables, library scan, hourly check
-  alert.ts     the "100% lost" DM and its pages
-  commands.ts  slash commands, the welcome message and the /perfect pages
+  alert.ts     the "100% lost" DM
+  commands.ts  slash commands, and the welcome message
+  perfect.ts   the /perfect pages
   webhook.ts   receives Discord's "app added" events and sends the welcome
 ```

@@ -1,0 +1,139 @@
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
+import { getArtwork, getOwnedGames } from "./steam.js";
+import { getLink, listGames, type TrackedGame } from "./tracker.js";
+
+export const PERFECT_PREFIX = "perfect";
+const PER_PAGE = 5;
+const PERFECT_COLOR = 0x66c0f4;
+const GOLD = 0xf5c542;
+const LOST_COLOR = 0xe5484d;
+
+type View = "name" | "count" | "time" | "lost";
+
+const VIEWS: { view: View; label: string; emoji: string; empty: string }[] = [
+  { view: "name", label: "A–Z", emoji: "🔤", empty: "No 100% games found yet. I look again every 6 hours." },
+  { view: "count", label: "Most achievements", emoji: "🔢", empty: "No 100% games found yet. I look again every 6 hours." },
+  { view: "time", label: "Most played", emoji: "⏱️", empty: "No 100% games found yet. I look again every 6 hours." },
+  { view: "lost", label: "Lost", emoji: "💔", empty: "Nothing lost. Every game you've finished is still at 100%." },
+];
+
+// listGames already sorts by most recently lost, then by name.
+function pick(games: TrackedGame[], view: View, minutes: Map<number, number>): TrackedGame[] {
+  if (view === "lost") {
+    return games.filter((g) => g.lostAt);
+  }
+  const perfect = games.filter((g) => !g.lostAt);
+  if (view === "count") {
+    return perfect.sort((a, b) => b.total - a.total);
+  }
+  if (view === "time") {
+    return perfect.sort((a, b) => (minutes.get(b.appId) ?? 0) - (minutes.get(a.appId) ?? 0));
+  }
+  return perfect;
+}
+
+const fmt = (n: number) => n.toLocaleString("en-US");
+
+// Like Steam: one decimal under 100 hours, none above.
+function formatPlaytime(minutes: number): string {
+  const hours = minutes / 60;
+  if (hours < 1) {
+    return `${minutes} min`;
+  }
+  return `${hours < 100 ? Number(hours.toFixed(1)) : fmt(Math.round(hours))} h`;
+}
+
+// Read live, so it's always current. Empty if Steam doesn't answer or the
+// profile went private; the list then just has no playtimes.
+async function getPlaytimes(steamId: string): Promise<Map<number, number>> {
+  try {
+    return new Map((await getOwnedGames(steamId))?.map((g) => [g.appId, g.minutes]));
+  } catch (err) {
+    console.warn(`[perfect] no playtimes: ${err instanceof Error ? err.message : err}`);
+    return new Map();
+  }
+}
+
+// Custom ids carry the whole state: perfect:<view>:<page>:<button>. The last
+// part only keeps ids unique when two buttons lead to the same page.
+export async function renderPerfect(discordUserId: string, customId = "") {
+  const link = await getLink(discordUserId);
+  if (!link) {
+    return { content: "Link your Steam profile first with `/link`.", embeds: [], components: [] };
+  }
+  const [, viewId, pageId] = customId.split(":");
+  const { view, empty } = VIEWS.find((v) => v.view === viewId) ?? VIEWS[0];
+  const [all, minutes] = await Promise.all([listGames(discordUserId), getPlaytimes(link.steamId)]);
+  const perfect = all.filter((g) => !g.lostAt);
+  const games = pick(all, view, minutes);
+  const pageCount = Math.max(1, Math.ceil(games.length / PER_PAGE));
+  const page = Math.min(Math.max(0, Number(pageId) || 0), pageCount - 1);
+  const shown = games.slice(page * PER_PAGE, (page + 1) * PER_PAGE);
+  const artwork = await getArtwork(shown.map((g) => g.appId));
+
+  const summary = new EmbedBuilder()
+    .setColor(PERFECT_COLOR)
+    .setAuthor({ name: "🏆 Steam · Perfect games" })
+    .setTitle(link.name)
+    .setURL(`https://steamcommunity.com/profiles/${link.steamId}`)
+    .addFields(
+      { name: "Perfect games", value: `🏆 **${fmt(perfect.length)}**`, inline: true },
+      { name: "Achievements", value: `⭐ **${fmt(perfect.reduce((sum, g) => sum + g.total, 0))}**`, inline: true },
+      {
+        name: "Playtime",
+        value: minutes.size
+          ? `⏱️ **${formatPlaytime(perfect.reduce((sum, g) => sum + (minutes.get(g.appId) ?? 0), 0))}**`
+          : "—",
+        inline: true,
+      },
+    );
+  if (shown.length === 0) {
+    summary.setDescription(empty);
+  }
+
+  const cards = shown.map((g) => {
+    const played = minutes.get(g.appId);
+    const playtime = played ? `  ·  ⏱️ ${formatPlaytime(played)}` : "";
+    const embed = new EmbedBuilder()
+      .setColor(g.lostAt ? LOST_COLOR : GOLD)
+      .setTitle(g.name.slice(0, 256))
+      .setURL(`https://steamcommunity.com/profiles/${link.steamId}/stats/${g.appId}/achievements`)
+      .setDescription(
+        g.lostAt
+          ? `💔 Lost 100% <t:${Math.floor(g.lostAt.getTime() / 1000)}:R>${playtime}`
+          : `🏆 **${fmt(g.total)}** achievement${g.total === 1 ? "" : "s"}${playtime}`,
+      );
+    const art = artwork.get(g.appId);
+    const thumbnail = art?.cover ?? art?.banner;
+    return thumbnail ? embed.setThumbnail(thumbnail) : embed;
+  });
+
+  const go = (action: string, emoji: string, target: number, disabled: boolean) =>
+    new ButtonBuilder()
+      .setCustomId(`${PERFECT_PREFIX}:${view}:${target}:${action}`)
+      .setEmoji(emoji)
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(disabled);
+  const nav = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    go("first", "⏮️", 0, page === 0),
+    go("prev", "◀️", page - 1, page === 0),
+    new ButtonBuilder()
+      .setCustomId(`${PERFECT_PREFIX}:label`)
+      .setLabel(`${page + 1} / ${pageCount}`)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    go("next", "▶️", page + 1, page >= pageCount - 1),
+    go("last", "⏭️", pageCount - 1, page >= pageCount - 1),
+  );
+  const tabs = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    VIEWS.map((v) =>
+      new ButtonBuilder()
+        .setCustomId(`${PERFECT_PREFIX}:${v.view}:0:tab`)
+        .setLabel(v.view === "lost" ? `Lost (${fmt(all.length - perfect.length)})` : v.label)
+        .setEmoji(v.emoji)
+        .setStyle(v.view === view ? ButtonStyle.Success : ButtonStyle.Secondary)
+        .setDisabled(v.view === view),
+    ),
+  );
+  return { content: "", embeds: [summary, ...cards], components: pageCount > 1 ? [nav, tabs] : [tabs] };
+}
