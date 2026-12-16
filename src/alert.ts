@@ -4,7 +4,9 @@ import { getArtwork, getGameAchievements } from "./steam.js";
 
 const ALERT_COLOR = 0xe5484d;
 const PERFECT_COLOR = 0xf5c542;
-const PREVIEW_APP = 620;
+// Vampire Survivors, the game most likely to do this to you.
+const PREVIEW_APP = 1794680;
+const PREVIEW_ADDED = 250;
 
 function progressBar(unlocked: number, total: number): string {
   // Never drawn full: there's always something missing in an alert.
@@ -92,5 +94,10 @@ export async function buildCelebration(discordUserId: string, steamId: string, g
 
 export async function buildPreview(steamId: string) {
   const total = (await getGameAchievements(PREVIEW_APP)).length;
-  return buildAlert(PREVIEW_APP, "Portal 2", steamId, total - 8, 8);
+  const message = await buildAlert(PREVIEW_APP, "Vampire Survivors", steamId, total - PREVIEW_ADDED, PREVIEW_ADDED);
+  const [embed] = message.embeds;
+  embed.setDescription(
+    `${embed.data.description}\n\n🧄 Yes, ${PREVIEW_ADDED} in one update. That makes ${total}, and they've probably added more while you were reading this.`,
+  );
+  return message;
 }
