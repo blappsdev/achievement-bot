@@ -11,7 +11,7 @@ A Discord bot that DMs you when a Steam game you have at 100% adds new achieveme
   - get pinged in the channel instead of a DM when a game loses its 100%
   - post your new 100% games so everyone can celebrate
 - `/channel set` and `/channel off` pick the channel for those posts, or stop them. They need the Manage Server permission.
-- `/preview` sends you a sample alert. It comes as a DM, or in the server's channel if you chose pings there with `/share`. It works once a minute.
+- `/preview` shows a sample of either message: a lost 100% or a new one. It's posted in the server's channel if you turned that message on there with `/share`, and sent as a DM otherwise. Each works once a minute.
 
 Your Steam profile and its **Game details** have to be public. Steam data is public once they are, so the bot doesn't check that a linked profile is yours.
 

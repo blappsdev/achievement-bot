@@ -18,7 +18,7 @@ import {
   type TextChannel,
   TextInputStyle,
 } from "discord.js";
-import { buildPreview } from "./alert.js";
+import { buildPreview, type PreviewKind } from "./alert.js";
 import { claimLink, claimPreview, scansAreFull, startLinkCooldown } from "./limits.js";
 import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import {
@@ -26,6 +26,7 @@ import {
   getServerChannel,
   lostTargets,
   missingPermissions,
+  perfectTargets,
   postInServer,
   removeServer,
   renderShare,
@@ -51,7 +52,16 @@ const PERSONAL_COMMANDS = [
     ),
   new SlashCommandBuilder().setName("perfect").setDescription("List your 100% games, and the ones that lost it"),
   new SlashCommandBuilder().setName("unlink").setDescription("Stop all alerts and delete your data from the bot"),
-  new SlashCommandBuilder().setName("preview").setDescription("Send me a sample of the alert I'd get"),
+  new SlashCommandBuilder()
+    .setName("preview")
+    .setDescription("See a sample of what I send")
+    .addStringOption((option) =>
+      option
+        .setName("message")
+        .setDescription("Which one to see")
+        .setRequired(true)
+        .addChoices({ name: "💔 Lost 100%", value: "lost" }, { name: "🎉 New 100%", value: "perfect" }),
+    ),
 ].map((command) =>
   command
     // Works in servers and as a personal install.
@@ -213,18 +223,20 @@ async function handleChannel(interaction: ChatInputCommandInteraction): Promise<
 
 async function handlePreview(interaction: ChatInputCommandInteraction): Promise<void> {
   const { id } = interaction.user;
-  const wait = claimPreview(id);
+  const kind: PreviewKind = interaction.options.getString("message", true) === "perfect" ? "perfect" : "lost";
+  const wait = claimPreview(id, kind);
   if (wait > 0) {
     await interaction.editReply(`You just did that. Try again in ${wait} seconds.`);
     return;
   }
-  const sample = await buildPreview();
-  // Goes where a real alert would, but only in the server it was asked from.
-  const target = (await lostTargets(id)).find((t) => t.guildId === interaction.guildId);
+  const sample = await buildPreview(kind, id);
+  // Goes where a real one would, but only in the server it was asked from.
+  const targets = await (kind === "lost" ? lostTargets(id) : perfectTargets(id, new Date()));
+  const target = targets.find((t) => t.guildId === interaction.guildId);
   if (target) {
-    const ping = { ...sample, content: `<@${id}>`, allowedMentions: { users: [id] } };
-    if (await postInServer(interaction.client, target, id, ping)) {
-      await interaction.editReply(`Posted a sample in <#${target.channelId}>, where your real alerts go.`);
+    const post = kind === "lost" ? { ...sample, content: `<@${id}>`, allowedMentions: { users: [id] } } : sample;
+    if (await postInServer(interaction.client, target, id, post, kind === "perfect" ? "🎉" : undefined)) {
+      await interaction.editReply(`Posted a sample in <#${target.channelId}>, where the real ones go.`);
       return;
     }
   }
@@ -235,8 +247,10 @@ async function handlePreview(interaction: ChatInputCommandInteraction): Promise<
   const reason = target ? `I couldn't post in <#${target.channelId}>, so I` : "I";
   await interaction.editReply(
     sent
-      ? `${reason} sent you a sample in DMs.`
-      : "I couldn't DM you, so real alerts won't arrive either. Allow DMs from a server we share, then try again.",
+      ? `${reason} sent you a sample in DMs.${
+          kind === "perfect" && !target ? " Real ones are only posted in servers where you turn them on with `/share`." : ""
+        }`
+      : "I couldn't DM you. Allow DMs from a server we share, then try again.",
   );
 }
 

@@ -92,16 +92,29 @@ export async function buildCelebration(discordUserId: string, steamId: string, g
   };
 }
 
+export type PreviewKind = "lost" | "perfect";
+
 // Anyone can ask for this, linked or not, so the button uses Steam's /my/ link.
-export async function buildPreview() {
+export async function buildPreview(kind: PreviewKind, discordUserId: string) {
+  const name = "Vampire Survivors";
   const total = (await getGameAchievements(PREVIEW_APP)).length;
-  const message = await buildAlert(PREVIEW_APP, "Vampire Survivors", "", total - PREVIEW_ADDED, PREVIEW_ADDED);
+  const lost = kind === "lost";
+  const message = lost
+    ? { content: "", ...(await buildAlert(PREVIEW_APP, name, "", total - PREVIEW_ADDED, PREVIEW_ADDED)) }
+    : await buildCelebration(
+        discordUserId,
+        "",
+        { appId: PREVIEW_APP, name, minutes: 250 * 60, achievements: total, finishedAt: new Date(), regained: false },
+        42,
+      );
+  const joke = lost
+    ? `Yes, ${PREVIEW_ADDED} in one update. That makes ${total}, and they've probably added more while you were reading this.`
+    : `All ${total} of them. Enjoy it quickly, the next update is probably tomorrow.`;
   const [embed] = message.embeds;
+  embed
+    .setAuthor({ name: `${embed.data.author?.name} (sample)` })
+    .setDescription(`${embed.data.description}\n\n🧄 ${joke}`)
+    .setFooter({ text: lost ? "This is a sample. You haven't lost anything." : "This is a sample, not a real 100%." });
   message.components[0].components[0].setURL(`https://steamcommunity.com/my/stats/${PREVIEW_APP}/achievements`);
-  embed.setAuthor({ name: "💔 Steam · 100% lost (sample)" });
-  embed.setFooter({ text: "This is a sample. You haven't lost anything." });
-  embed.setDescription(
-    `${embed.data.description}\n\n🧄 Yes, ${PREVIEW_ADDED} in one update. That makes ${total}, and they've probably added more while you were reading this.`,
-  );
   return message;
 }

@@ -32,19 +32,21 @@ export function startLinkCooldown(discordUserId: string): void {
 
 const previewAllowedAt = new Map<string, number>();
 
-// Claims a /preview. Returns the seconds to wait if it's too soon.
-export function claimPreview(discordUserId: string): number {
+// Claims a /preview, one wait per kind so both can be tried in a row. Returns
+// the seconds to wait if it's too soon.
+export function claimPreview(discordUserId: string, kind: string): number {
+  const key = `${discordUserId}:${kind}`;
   const now = Date.now();
   for (const [id, at] of previewAllowedAt) {
     if (at <= now) {
       previewAllowedAt.delete(id);
     }
   }
-  const allowedAt = previewAllowedAt.get(discordUserId);
+  const allowedAt = previewAllowedAt.get(key);
   if (allowedAt) {
     return Math.ceil((allowedAt - now) / 1000);
   }
-  previewAllowedAt.set(discordUserId, now + PREVIEW_COOLDOWN_MS);
+  previewAllowedAt.set(key, now + PREVIEW_COOLDOWN_MS);
   return 0;
 }
 
