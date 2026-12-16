@@ -32,6 +32,10 @@ function pick(games: TrackedGame[], view: View, minutes: Map<number, number>): T
   return perfect;
 }
 
+const PLAYTIME_TTL_MS = 5 * 60_000;
+const MAX_CACHED = 50;
+const playtimes = new Map<string, { minutes: Map<number, number>; until: number }>();
+
 const fmt = (n: number) => n.toLocaleString("en-US");
 
 // Like Steam: one decimal under 100 hours, none above.
@@ -43,11 +47,22 @@ function formatPlaytime(minutes: number): string {
   return `${hours < 100 ? Number(hours.toFixed(1)) : fmt(Math.round(hours))} h`;
 }
 
-// Read live, so it's always current. Empty if Steam doesn't answer or the
+// Kept for a few minutes, so flipping through pages doesn't ask Steam for the
+// whole library each time. Empty if Steam doesn't answer or the
 // profile went private; the list then just has no playtimes.
 async function getPlaytimes(steamId: string): Promise<Map<number, number>> {
+  const cached = playtimes.get(steamId);
+  if (cached && cached.until > Date.now()) {
+    return cached.minutes;
+  }
   try {
-    return new Map((await getOwnedGames(steamId))?.map((g) => [g.appId, g.minutes]));
+    const minutes = new Map((await getOwnedGames(steamId))?.map((g) => [g.appId, g.minutes]));
+    playtimes.delete(steamId);
+    playtimes.set(steamId, { minutes, until: Date.now() + PLAYTIME_TTL_MS });
+    if (playtimes.size > MAX_CACHED) {
+      playtimes.delete(playtimes.keys().next().value!);
+    }
+    return minutes;
   } catch (err) {
     console.warn(`[perfect] no playtimes: ${err instanceof Error ? err.message : err}`);
     return new Map();

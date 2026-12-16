@@ -1,6 +1,7 @@
 import { type Client, DiscordAPIError } from "discord.js";
 import { buildAlert } from "./alert.js";
 import { getPool } from "./db.js";
+import { withScanSlot } from "./limits.js";
 import {
   findCompleteCandidates,
   type GameAchievement,
@@ -17,6 +18,10 @@ const CHECK_MS = 60 * 60_000;
 // How often each library is rescanned for newly completed games.
 const RESCAN_HOURS = 6;
 const RESCAN_TICK_MS = 10 * 60_000;
+// Ceilings per person, so one giant library can't use up the Steam key's daily
+// requests. The most played games go first.
+const MAX_LIBRARY = 10_000;
+const MAX_TRACKED = 2_000;
 // Unknown user, missing access, can't DM this user: retrying won't help.
 const UNDELIVERABLE = [10013, 50001, 50007, 50278];
 
@@ -101,7 +106,11 @@ function getLocked(progress: Map<string, boolean>, current: GameAchievement[]): 
 // Finds games the player has at 100% that aren't tracked yet (or that they've
 // completed again) and records them. Never notifies. Returns false when the
 // profile's game details are private.
-export async function scanLibrary(link: SteamLink): Promise<boolean> {
+export function scanLibrary(link: SteamLink): Promise<boolean> {
+  return withScanSlot(() => runScan(link));
+}
+
+async function runScan(link: SteamLink): Promise<boolean> {
   const pool = getPool();
   const games = await getOwnedGames(link.steamId);
   if (!games) {
@@ -113,10 +122,13 @@ export async function scanLibrary(link: SteamLink): Promise<boolean> {
   const tracked = new Set(rows.map((r) => r.app_id as number));
   const candidates = await findCompleteCandidates(
     link.steamId,
-    games.filter((g) => !tracked.has(g.appId)),
+    games
+      .filter((g) => !tracked.has(g.appId))
+      .sort((a, b) => b.minutes - a.minutes)
+      .slice(0, MAX_LIBRARY),
   );
 
-  for (const game of candidates) {
+  for (const game of candidates.slice(0, Math.max(0, MAX_TRACKED - tracked.size))) {
     try {
       const progress = await getPlayerAchievements(link.steamId, game.appId);
       if (progress && (await isComplete(progress, game.appId))) {

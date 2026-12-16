@@ -23,6 +23,10 @@ Games borrowed through Steam Families aren't in your library, so they aren't wat
 
 `GetTopAchievementsForGames`, `GetGameAchievements` and `GetItems` (game artwork) aren't in Valve's documentation. If the first stops working, the scan falls back to checking played games one at a time. The hourly check has no fallback for the second. Without the third, messages just have no game art.
 
+## Limits
+
+Everyone shares one Steam API key (100,000 requests a day), so the bot limits what one person can use: `/link` works once every 5 minutes, two libraries are scanned at a time, and it looks at up to 10,000 games and watches up to 2,000 per person, most played first.
+
 ## Setup
 
 Copy `.env.example` to `.env` and fill it in:
@@ -71,5 +75,6 @@ src/
   alert.ts     the "100% lost" DM
   commands.ts  slash commands, and the welcome message
   perfect.ts   the /perfect pages
+  limits.ts    /link cooldown and the scan queue
   webhook.ts   receives Discord's "app added" events and sends the welcome
 ```

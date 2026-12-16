@@ -7,6 +7,8 @@ import { buildWelcomeMessage } from "./commands.js";
 // this needs a public HTTPS address (set on the app's Webhooks page).
 
 const MAX_BODY_BYTES = 256 * 1024;
+// Discord retries for up to 10 minutes. Older than that is a replay.
+const MAX_AGE_SECONDS = 15 * 60;
 // DER header that turns Discord's raw 32-byte Ed25519 key into an SPKI key.
 const ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
@@ -42,6 +44,10 @@ export function createWebhookServer(publicKey: KeyObject, onAuthorized: (userId:
       const timestamp = Buffer.from(String(req.headers["x-signature-timestamp"] ?? ""));
       // Discord sends bad signatures on purpose and expects a 401.
       if (signature.length !== 64 || !verify(null, Buffer.concat([timestamp, body]), publicKey, signature)) {
+        res.writeHead(401).end();
+        return;
+      }
+      if (Math.abs(Date.now() / 1000 - Number(timestamp.toString())) > MAX_AGE_SECONDS) {
         res.writeHead(401).end();
         return;
       }

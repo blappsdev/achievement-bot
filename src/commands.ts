@@ -16,6 +16,7 @@ import {
   TextInputStyle,
 } from "discord.js";
 import { buildPreview } from "./alert.js";
+import { claimLink, scansAreFull, startLinkCooldown } from "./limits.js";
 import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
 import { getLink, listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
@@ -86,6 +87,15 @@ async function handleLink(
   interaction: ChatInputCommandInteraction | ModalSubmitInteraction,
   input: string,
 ): Promise<void> {
+  const wait = claimLink(interaction.user.id);
+  if (wait > 0) {
+    await interaction.editReply(`You just did that. Try again in ${wait > 60 ? `${Math.ceil(wait / 60)} minutes` : `${wait} seconds`}.`);
+    return;
+  }
+  if (scansAreFull()) {
+    await interaction.editReply("Lots of people are linking right now. Try again in a few minutes.");
+    return;
+  }
   const steamId = await resolveSteamId(input);
   const profile = steamId ? await getProfile(steamId) : undefined;
   if (!profile) {
@@ -98,6 +108,7 @@ async function handleLink(
     await interaction.editReply(PRIVATE_HELP);
     return;
   }
+  startLinkCooldown(interaction.user.id);
   await setLink(interaction.user.id, profile);
   await interaction.editReply(
     `🔗 Linked to **${profile.name}**. Looking for your 100% games, this can take a few minutes…`,

@@ -1,0 +1,57 @@
+// Keeps one person from using up the Steam key everyone shares. Held in
+// memory: a restart just resets the waits.
+
+const LINK_RETRY_MS = 10_000;
+const LINK_COOLDOWN_MS = 5 * 60_000;
+const MAX_SCANS = 2;
+const MAX_WAITING = 20;
+
+const linkAllowedAt = new Map<string, number>();
+
+// Claims a /link attempt. Returns the seconds to wait if it's too soon. Typos
+// only cost a short wait; startLinkCooldown sets the long one.
+export function claimLink(discordUserId: string): number {
+  const now = Date.now();
+  const allowedAt = linkAllowedAt.get(discordUserId) ?? 0;
+  if (allowedAt > now) {
+    return Math.ceil((allowedAt - now) / 1000);
+  }
+  for (const [id, at] of linkAllowedAt) {
+    if (at <= now) {
+      linkAllowedAt.delete(id);
+    }
+  }
+  linkAllowedAt.set(discordUserId, now + LINK_RETRY_MS);
+  return 0;
+}
+
+export function startLinkCooldown(discordUserId: string): void {
+  linkAllowedAt.set(discordUserId, Date.now() + LINK_COOLDOWN_MS);
+}
+
+let running = 0;
+const waiting: (() => void)[] = [];
+
+export function scansAreFull(): boolean {
+  return waiting.length >= MAX_WAITING;
+}
+
+// Library scans are the expensive part, so only a couple run at once.
+export async function withScanSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (running >= MAX_SCANS) {
+    // The finishing scan hands its slot over, so `running` stays as it is.
+    await new Promise<void>((resolve) => waiting.push(resolve));
+  } else {
+    running++;
+  }
+  try {
+    return await task();
+  } finally {
+    const next = waiting.shift();
+    if (next) {
+      next();
+    } else {
+      running--;
+    }
+  }
+}

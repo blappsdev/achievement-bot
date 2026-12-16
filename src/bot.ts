@@ -7,6 +7,8 @@ export function createClient(): Client {
   return new Client({
     // Slash commands, buttons and outgoing DMs need nothing more.
     intents: [GatewayIntentBits.Guilds],
+    // Steam names are written by strangers; never let one ping anybody.
+    allowedMentions: { parse: [] },
   });
 }
 
