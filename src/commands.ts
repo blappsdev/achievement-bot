@@ -34,6 +34,7 @@ import {
   setServerChannel,
 } from "./servers.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
+import { recordEvent } from "./telemetry.js";
 import { listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
 
 const LINK_BUTTON = "link";
@@ -160,6 +161,7 @@ async function handleLink(
   }
   startLinkCooldown(interaction.user.id);
   await setLink(interaction.user.id, profile);
+  recordEvent("link", { user: interaction.user.id, guild: interaction.guildId, detail: { steamId: profile.steamId, name: profile.name } });
   await interaction.editReply(
     `🔗 Linked to **${profile.name}**. Looking for your 100% games, this can take a few minutes…`,
   );
@@ -263,7 +265,11 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
       return;
     case "unlink":
       await interaction.editReply(
-        (await removeLink(interaction.user.id))
+        (await removeLink(interaction.user.id).then((removed) => {
+          // Not tied to them: their history is gone with the rest of their data.
+          if (removed) recordEvent("unlink");
+          return removed;
+        }))
           ? "Unlinked. Your data is deleted and you won't get any more alerts."
           : "You don't have a Steam profile linked.",
       );
@@ -275,6 +281,24 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
       return handleChannel(interaction);
     case "preview":
       return handlePreview(interaction);
+  }
+}
+
+// History for the admin panel. Never allowed to break the command itself.
+function recordCommand(interaction: ChatInputCommandInteraction): void {
+  try {
+    recordEvent("command", {
+      user: interaction.user.id,
+      guild: interaction.guildId,
+      detail: {
+        name: interaction.commandName,
+        sub: interaction.options.getSubcommand(false) ?? undefined,
+        install: interaction.authorizingIntegrationOwners?.[ApplicationIntegrationType.GuildInstall] ? "server" : "user",
+        where: interaction.guildId ? "server" : "dm",
+      },
+    });
+  } catch {
+    // Nothing worth failing over.
   }
 }
 
@@ -317,6 +341,7 @@ export function registerCommands(client: Client): void {
       }
       // Acknowledged first: Discord drops interactions after 3 seconds.
       if (interaction.isChatInputCommand()) {
+        recordCommand(interaction);
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         await handleCommand(interaction);
       } else {

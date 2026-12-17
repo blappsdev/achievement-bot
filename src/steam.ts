@@ -1,3 +1,5 @@
+import { recordSteamCall } from "./telemetry.js";
+
 // Steam Web API calls. Everything here reads public profile data with the
 // bot's own key, so users never log in or hand over credentials.
 
@@ -52,9 +54,15 @@ async function request<T>(
   options: { keyless?: boolean } = {},
 ): Promise<T> {
   const query = new URLSearchParams(options.keyless ? params : { key: apiKey(), ...params });
-  const res = await fetch(`${API}/${method}/?${query}`, {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
+  const started = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(`${API}/${method}/?${query}`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  } catch (err) {
+    recordSteamCall(method, 0, Date.now() - started);
+    throw err;
+  }
+  recordSteamCall(method, res.status, Date.now() - started);
   if (!res.ok) {
     // Never include the URL: it carries the API key.
     throw new SteamError(res.status, `${method} returned HTTP ${res.status}`);

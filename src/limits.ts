@@ -53,6 +53,8 @@ export function claimPreview(discordUserId: string, kind: string): number {
 let running = 0;
 const waiting: (() => void)[] = [];
 
+export const scanQueue = () => ({ running, waiting: waiting.length, max: MAX_SCANS, maxWaiting: MAX_WAITING });
+
 export function scansAreFull(): boolean {
   return waiting.length >= MAX_WAITING;
 }

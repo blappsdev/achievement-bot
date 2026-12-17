@@ -2,6 +2,7 @@ import { createPublicKey, type KeyObject, verify } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { type Client, Routes } from "discord.js";
 import { buildWelcomeMessage } from "./commands.js";
+import { recordEvent } from "./telemetry.js";
 
 // Discord only reports "someone added the app" over HTTP, not the Gateway, so
 // this needs a public HTTPS address (set on the app's Webhooks page).
@@ -77,6 +78,7 @@ export async function startWebhookServer(client: Client): Promise<void> {
     const user = await client.users.fetch(userId);
     await user.send(buildWelcomeMessage());
     console.log(`[webhook] welcomed ${userId}`);
+    recordEvent("welcome", { user: userId });
   });
   server.on("error", (err) => console.error(`[webhook] ${err.message}`));
   server.listen(port, () => console.log(`[webhook] listening on ${port}`));

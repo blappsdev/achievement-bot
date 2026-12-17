@@ -14,6 +14,7 @@ import {
   pace,
   type SteamProfile,
 } from "./steam.js";
+import { forgetUser, loopFinished, loopRegistered, loopStarted, recordEvent } from "./telemetry.js";
 
 // How often every tracked game's achievement list is checked.
 const CHECK_MS = 60 * 60_000;
@@ -57,6 +58,7 @@ export async function ensureTables(): Promise<void> {
       scanned_at timestamptz
     );
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS recent_at timestamptz;
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS linked_at timestamptz;
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS fully_scanned boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS perfect_game (
       discord_user_id text NOT NULL REFERENCES steam_link ON DELETE CASCADE,
@@ -93,7 +95,7 @@ export async function setLink(discordUserId: string, profile: SteamProfile): Pro
     profile.steamId,
   ]);
   await pool.query(
-    `INSERT INTO steam_link (discord_user_id, steam_id, name, scanned_at) VALUES ($1, $2, $3, now())
+    `INSERT INTO steam_link (discord_user_id, steam_id, name, scanned_at, linked_at) VALUES ($1, $2, $3, now(), now())
      ON CONFLICT (discord_user_id) DO UPDATE SET name = excluded.name, scanned_at = now(), fully_scanned = false`,
     [discordUserId, profile.steamId, profile.name],
   );
@@ -101,6 +103,7 @@ export async function setLink(discordUserId: string, profile: SteamProfile): Pro
 
 export async function removeLink(discordUserId: string): Promise<boolean> {
   const result = await getPool().query("DELETE FROM steam_link WHERE discord_user_id = $1", [discordUserId]);
+  await forgetUser(discordUserId);
   return (result.rowCount ?? 0) > 0;
 }
 
@@ -128,8 +131,18 @@ function getLocked(progress: Map<string, number>, current: GameAchievement[]): G
 // when the profile's game details are private.
 export async function scanLibrary(link: SteamLink, client?: Client, recentOnly = false): Promise<boolean> {
   const finished: FinishedGame[] = [];
+  let started = 0;
   try {
-    const shared = await withScanSlot(() => runScan(link, recentOnly, finished));
+    const shared = await withScanSlot(() => {
+      started = Date.now();
+      return runScan(link, recentOnly, finished);
+    });
+    if (!recentOnly || finished.length > 0) {
+      recordEvent("scan", {
+        user: link.discordUserId,
+        detail: { recentOnly, ms: Date.now() - started, found: finished.length, shared },
+      });
+    }
     if (shared && !recentOnly) {
       const first = await getPool().query(
         `UPDATE steam_link SET fully_scanned = true
@@ -141,6 +154,12 @@ export async function scanLibrary(link: SteamLink, client?: Client, recentOnly =
       }
     }
     return shared;
+  } catch (err) {
+    recordEvent("scan", {
+      user: link.discordUserId,
+      detail: { recentOnly, ms: started ? Date.now() - started : 0, found: finished.length, error: String(err) },
+    });
+    throw err;
   } finally {
     // Also after a scan that broke off: what it recorded won't be found again.
     if (client && finished.length > 0) {
@@ -230,7 +249,13 @@ async function celebrate(client: Client, link: SteamLink, finished: FinishedGame
       const count = (await listGames(link.discordUserId)).filter((g) => !g.lostAt).length;
       const message = await buildCelebration(link.discordUserId, link.steamId, game, count);
       for (const target of targets) {
-        await postInServer(client, target, link.discordUserId, message, "🎉");
+        if (await postInServer(client, target, link.discordUserId, message, "🎉")) {
+          recordEvent("celebrate", {
+            user: link.discordUserId,
+            guild: target.guildId,
+            detail: { appId: game.appId, game: game.name, regained: game.regained },
+          });
+        }
       }
     } catch (err) {
       console.error(`[celebrate] ${link.steamId} app ${game.appId}: ${err instanceof Error ? err.message : err}`);
@@ -272,7 +297,7 @@ export async function checkGames(client: Client): Promise<void> {
   }
 }
 
-async function checkGame(client: Client, appId: number): Promise<void> {
+export async function checkGame(client: Client, appId: number): Promise<void> {
   const current = await getGameAchievements(appId);
   if (current.length === 0) {
     // Every watched game has achievements, so this is Steam misbehaving.
@@ -333,6 +358,7 @@ async function checkPlayer(client: Client, appId: number, row: PerfectRow, curre
     };
     posted = (await postInServer(client, target, row.discord_user_id, ping)) || posted;
   }
+  let delivered = posted ? "channel" : "dm";
   try {
     // Also when every channel failed: an alert should never just disappear.
     if (!posted) {
@@ -343,8 +369,13 @@ async function checkPlayer(client: Client, appId: number, row: PerfectRow, curre
     if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
       throw err;
     }
+    delivered = "undeliverable";
     console.error(`[check] can't DM ${row.discord_user_id}: ${err.message}`);
   }
+  recordEvent("alert", {
+    user: row.discord_user_id,
+    detail: { appId, game: row.name, added: locked.length, unlocked: unlocked.length, delivered },
+  });
   await getPool().query("UPDATE perfect_game SET lost_at = now() WHERE discord_user_id = $1 AND app_id = $2", [
     row.discord_user_id,
     appId,
@@ -396,6 +427,16 @@ export async function checkRecentGames(client: Client): Promise<void> {
   }
 }
 
+// So the admin panel can start a loop early. A run already going isn't doubled.
+const runNow = new Map<string, () => Promise<void>>();
+export function runLoop(name: string): boolean {
+  const run = runNow.get(name);
+  if (run) {
+    void run();
+  }
+  return Boolean(run);
+}
+
 // Runs `task` now and then every `ms`, skipping a run while the last one is
 // still going.
 function every(ms: number, name: string, task: () => Promise<void>): void {
@@ -405,14 +446,20 @@ function every(ms: number, name: string, task: () => Promise<void>): void {
       return;
     }
     running = true;
+    loopStarted(name);
+    let failure: unknown;
     try {
       await task();
     } catch (err) {
+      failure = err;
       console.error(`[${name}] failed: ${err instanceof Error ? err.message : err}`);
     } finally {
       running = false;
+      loopFinished(name, failure);
     }
   };
+  loopRegistered(name, ms);
+  runNow.set(name, run);
   void run();
   setInterval(() => void run(), ms);
 }
