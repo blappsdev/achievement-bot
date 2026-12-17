@@ -89,13 +89,17 @@ const appIdOf = (v: unknown) => {
 
 const people = new Map<string, { user?: User; at: number }>();
 const PEOPLE_TTL_MS = 30 * 60_000;
+// A failed lookup (Discord hiccup, bot still connecting) is tried again soon.
+const MISSING_TTL_MS = 60_000;
+const LOOKUPS_AT_ONCE = 5;
 
 async function lookupUsers(client: Client, ids: string[]): Promise<Json> {
   const out: Json = {};
-  await Promise.all(
-    [...new Set(ids)].slice(0, 200).map(async (id) => {
+  const queue = [...new Set(ids)].slice(0, 200);
+  const worker = async () => {
+    for (let id = queue.shift(); id; id = queue.shift()) {
       let entry = people.get(id);
-      if (!entry || Date.now() - entry.at > PEOPLE_TTL_MS) {
+      if (!entry || Date.now() - entry.at > (entry.user ? PEOPLE_TTL_MS : MISSING_TTL_MS)) {
         const user = client.users.cache.get(id) ?? (await client.users.fetch(id).catch(() => undefined));
         entry = { user, at: Date.now() };
         people.set(id, entry);
@@ -103,8 +107,9 @@ async function lookupUsers(client: Client, ids: string[]): Promise<Json> {
       if (entry.user) {
         out[id] = { username: entry.user.username, globalName: entry.user.globalName, avatar: entry.user.displayAvatarURL({ size: 64 }) };
       }
-    }),
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: LOOKUPS_AT_ONCE }, worker));
   return out;
 }
 
