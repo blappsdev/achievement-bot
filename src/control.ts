@@ -16,7 +16,7 @@ import {
   startedAt,
   steamSinceStart,
 } from "./telemetry.js";
-import { checkGame, getLink, removeLink, runLoop, scanLibrary } from "./tracker.js";
+import { checkGame, getLink, rememberDiscordUser, removeLink, runLoop, scanLibrary } from "./tracker.js";
 
 // A small JSON API for an admin panel that runs as its own service. It only
 // starts when CONTROL_TOKEN is set, and should only be reachable on a private
@@ -103,6 +103,7 @@ async function lookupUsers(client: Client, ids: string[]): Promise<Json> {
         const user = client.users.cache.get(id) ?? (await client.users.fetch(id).catch(() => undefined));
         entry = { user, at: Date.now() };
         people.set(id, entry);
+        if (user) await rememberDiscordUser(user);
       }
       if (entry.user) {
         out[id] = { username: entry.user.username, globalName: entry.user.globalName, avatar: entry.user.displayAvatarURL({ size: 64 }) };
@@ -371,12 +372,33 @@ async function handle(client: Client, req: IncomingMessage, url: URL): Promise<J
   throw new HttpError(404, "not found");
 }
 
+// Fills in names for people who linked before names were kept, slowly, so
+// Discord's rate limits are never close.
+async function backfillNames(client: Client): Promise<void> {
+  const { rows } = await getPool().query<{ discord_user_id: string }>(
+    "SELECT discord_user_id FROM steam_link WHERE discord_name IS NULL",
+  );
+  let saved = 0;
+  for (const { discord_user_id: id } of rows) {
+    const user = await client.users.fetch(id).catch(() => undefined);
+    if (user) {
+      await rememberDiscordUser(user);
+      saved++;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+  }
+  if (rows.length) console.log(`[control] saved Discord names for ${saved} of ${rows.length} users`);
+}
+
 export function startControlServer(client: Client): void {
   const token = process.env.CONTROL_TOKEN;
   if (!token || token.length < 32) {
     if (token) console.error("[control] CONTROL_TOKEN must be at least 32 characters; control API off");
     return;
   }
+  setTimeout(() => {
+    backfillNames(client).catch((err) => console.error(`[control] name backfill: ${err instanceof Error ? err.message : err}`));
+  }, 30_000);
   const port = Number(process.env.CONTROL_PORT) || 4300;
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const reply = (code: number, body: unknown) => {

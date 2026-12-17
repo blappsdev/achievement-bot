@@ -60,6 +60,9 @@ export async function ensureTables(): Promise<void> {
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS recent_at timestamptz;
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS linked_at timestamptz;
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS fully_scanned boolean NOT NULL DEFAULT false;
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS discord_name text;
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS discord_global_name text;
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS discord_avatar text;
     CREATE TABLE IF NOT EXISTS perfect_game (
       discord_user_id text NOT NULL REFERENCES steam_link ON DELETE CASCADE,
       app_id integer NOT NULL,
@@ -85,6 +88,26 @@ export async function getLink(discordUserId: string): Promise<(SteamLink & { ful
       fullyScanned: rows[0].fully_scanned,
     }
   );
+}
+
+// Keeps the linked user's Discord name and avatar for the admin panel, so it
+// never has to ask Discord. Does nothing for people who aren't linked.
+export async function rememberDiscordUser(user: {
+  id: string;
+  username: string;
+  globalName: string | null;
+  displayAvatarURL: (options?: { size?: number }) => string;
+}): Promise<void> {
+  try {
+    await getPool().query(
+      `UPDATE steam_link SET discord_name = $2, discord_global_name = $3, discord_avatar = $4
+       WHERE discord_user_id = $1
+         AND (discord_name, discord_global_name, discord_avatar) IS DISTINCT FROM ($2, $3, $4)`,
+      [user.id, user.username, user.globalName, user.displayAvatarURL({ size: 64 })],
+    );
+  } catch (err) {
+    console.error(`[link] saving Discord name: ${err instanceof Error ? err.message : err}`);
+  }
 }
 
 export async function setLink(discordUserId: string, profile: SteamProfile): Promise<void> {

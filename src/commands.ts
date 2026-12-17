@@ -35,7 +35,7 @@ import {
 } from "./servers.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
 import { recordEvent } from "./telemetry.js";
-import { listGames, removeLink, scanLibrary, setLink } from "./tracker.js";
+import { listGames, rememberDiscordUser, removeLink, scanLibrary, setLink } from "./tracker.js";
 
 const LINK_BUTTON = "link";
 const LINK_MODAL = "linkmodal";
@@ -161,6 +161,7 @@ async function handleLink(
   }
   startLinkCooldown(interaction.user.id);
   await setLink(interaction.user.id, profile);
+  void rememberDiscordUser(interaction.user);
   recordEvent("link", { user: interaction.user.id, guild: interaction.guildId, detail: { steamId: profile.steamId, name: profile.name } });
   await interaction.editReply(
     `🔗 Linked to **${profile.name}**. Looking for your 100% games, this can take a few minutes…`,
@@ -287,6 +288,7 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
 // History for the admin panel. Never allowed to break the command itself.
 function recordCommand(interaction: ChatInputCommandInteraction): void {
   try {
+    void rememberDiscordUser(interaction.user);
     recordEvent("command", {
       user: interaction.user.id,
       guild: interaction.guildId,
