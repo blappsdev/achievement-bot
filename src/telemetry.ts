@@ -166,7 +166,7 @@ export const EVENT_KINDS: EventKind[] = [
 ];
 
 // Kept this long, and deleted with the rest of someone's data when they unlink.
-const EVENT_DAYS = 90;
+const EVENT_DAYS = 30;
 let tablesReady = false;
 
 export async function ensureTelemetryTables(): Promise<void> {
@@ -190,6 +190,11 @@ export async function ensureTelemetryTables(): Promise<void> {
       PRIMARY KEY (day, method)
     );
   `);
+  // Usage counts aren't tied to anyone (Developer Policy: only aggregated or
+  // de-identified data for improving the app), including older rows.
+  await getPool().query(
+    "UPDATE bot_event SET discord_user_id = NULL WHERE kind IN ('command', 'welcome') AND discord_user_id IS NOT NULL",
+  );
   tablesReady = true;
 }
 

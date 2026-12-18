@@ -1,7 +1,6 @@
 import { createPublicKey, type KeyObject, verify } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { type Client, Routes } from "discord.js";
-import { buildWelcomeMessage } from "./commands.js";
 import { recordEvent } from "./telemetry.js";
 
 // Discord only reports "someone added the app" over HTTP, not the Gateway, so
@@ -64,7 +63,7 @@ export function createWebhookServer(publicKey: KeyObject, onAuthorized: (userId:
       const userId = payload.event?.data?.user?.id;
       if (payload.type === 1 && payload.event?.type === "APPLICATION_AUTHORIZED" && userId) {
         onAuthorized(userId).catch((err) => {
-          console.error(`[webhook] welcome to ${userId} failed: ${err instanceof Error ? err.message : err}`);
+          console.error(`[webhook] install event failed: ${err instanceof Error ? err.message : err}`);
         });
       }
     });
@@ -74,11 +73,12 @@ export function createWebhookServer(publicKey: KeyObject, onAuthorized: (userId:
 export async function startWebhookServer(client: Client): Promise<void> {
   const app = (await client.rest.get(Routes.currentApplication())) as { verify_key: string };
   const port = Number(process.env.PORT) || 4100;
-  const server = createWebhookServer(parsePublicKey(app.verify_key), async (userId) => {
-    const user = await client.users.fetch(userId);
-    await user.send(buildWelcomeMessage());
-    console.log(`[webhook] welcomed ${userId}`);
-    recordEvent("welcome", { user: userId });
+  // Only counted. No welcome DM: Discord's Developer Policy needs explicit
+  // permission to message someone, and adding the app isn't that. /help and
+  // the app's description explain how to start.
+  const server = createWebhookServer(parsePublicKey(app.verify_key), async () => {
+    console.log("[webhook] the app was added");
+    recordEvent("welcome", {});
   });
   server.on("error", (err) => console.error(`[webhook] ${err.message}`));
   server.listen(port, () => console.log(`[webhook] listening on ${port}`));

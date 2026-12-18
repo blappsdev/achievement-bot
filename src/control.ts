@@ -16,14 +16,13 @@ import {
   startedAt,
   steamSinceStart,
 } from "./telemetry.js";
-import { checkGame, getLink, rememberDiscordUser, removeLink, runLoop, scanLibrary } from "./tracker.js";
+import { checkGame, getLink, removeLink, runLoop, scanLibrary } from "./tracker.js";
 
 // A small JSON API for an admin panel that runs as its own service. It only
 // starts when CONTROL_TOKEN is set, and should only be reachable on a private
 // network: every request needs that token.
 
 const MAX_BODY_BYTES = 64 * 1024;
-const BROADCAST_GAP_MS = 1100;
 
 type Json = Record<string, unknown>;
 class HttpError extends Error {
@@ -103,7 +102,6 @@ async function lookupUsers(client: Client, ids: string[]): Promise<Json> {
         const user = client.users.cache.get(id) ?? (await client.users.fetch(id).catch(() => undefined));
         entry = { user, at: Date.now() };
         people.set(id, entry);
-        if (user) await rememberDiscordUser(user);
       }
       if (entry.user) {
         out[id] = { username: entry.user.username, globalName: entry.user.globalName, avatar: entry.user.displayAvatarURL({ size: 64 }) };
@@ -137,20 +135,6 @@ const guildSummary = (client: Client) =>
     icon: g.iconURL({ size: 64 }),
   }));
 
-// ---- Broadcast --------------------------------------------------------------
-
-interface Broadcast {
-  running: boolean;
-  total: number;
-  sent: number;
-  failed: number;
-  startedAt: number;
-}
-let broadcast: Broadcast | undefined;
-
-function background(what: string, task: () => Promise<unknown>): void {
-  task().catch((err) => console.error(`[control] ${what} failed: ${err instanceof Error ? err.message : err}`));
-}
 
 // ---- Routes -----------------------------------------------------------------
 
@@ -191,7 +175,6 @@ async function status(client: Client): Promise<Json> {
     },
     logs: { ...logTotals, kept: logLines.length, total: logCount() },
     pool: { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount },
-    broadcast,
     env: Object.fromEntries(
       ["DISCORD_BOT_TOKEN", "STEAM_API_KEY", "DATABASE_URL", "PORT", "CONTROL_TOKEN"].map((k) => [k, Boolean(process.env[k])]),
     ),
@@ -246,13 +229,6 @@ async function act(client: Client, name: string, body: Json): Promise<Json> {
       background(name, () => scanLibrary(link, client, name === "recent"));
       return { message: name === "scan" ? "Library scan started. Refresh in a minute to see what it found." : "Checking their recently played games." };
     }
-    case "dm": {
-      const content = text(body.text);
-      if (!content) throw new HttpError(400, "Write something first.");
-      const user = await client.users.fetch(snowflake(body.user));
-      await user.send({ content });
-      return { message: "DM sent." };
-    }
     case "forget": {
       await getPool().query("DELETE FROM perfect_game WHERE discord_user_id = $1 AND app_id = $2", [snowflake(body.user), appIdOf(body.appId)]);
       return { message: "Game forgotten. The next scan adds it back if it's at 100%." };
@@ -302,28 +278,6 @@ async function act(client: Client, name: string, body: Json): Promise<Json> {
       client.user?.setPresence({ status, activities: state ? [{ name: "Custom Status", state, type: ActivityType.Custom }] : [] });
       return { message: "Status updated." };
     }
-    case "broadcast": {
-      const content = text(body.text);
-      if (!content) throw new HttpError(400, "Write something first.");
-      if (broadcast?.running) throw new HttpError(409, "One is already being sent.");
-      const ids = (await getPool().query("SELECT discord_user_id FROM steam_link")).rows.map((r) => r.discord_user_id as string);
-      const job: Broadcast = { running: true, total: ids.length, sent: 0, failed: 0, startedAt: Date.now() };
-      broadcast = job;
-      background("broadcast", async () => {
-        for (const id of ids) {
-          try {
-            await (await client.users.fetch(id)).send({ content });
-            job.sent++;
-          } catch {
-            job.failed++;
-          }
-          await new Promise((r) => setTimeout(r, BROADCAST_GAP_MS));
-        }
-        job.running = false;
-        console.log(`[control] broadcast done: ${job.sent} sent, ${job.failed} failed`);
-      });
-      return { message: `Sending to ${ids.length} people, about one a second.` };
-    }
     default:
       throw new HttpError(404, "Unknown action.");
   }
@@ -372,22 +326,9 @@ async function handle(client: Client, req: IncomingMessage, url: URL): Promise<J
   throw new HttpError(404, "not found");
 }
 
-// Fills in names for people who linked before names were kept, slowly, so
-// Discord's rate limits are never close.
-async function backfillNames(client: Client): Promise<void> {
-  const { rows } = await getPool().query<{ discord_user_id: string }>(
-    "SELECT discord_user_id FROM steam_link WHERE discord_name IS NULL",
-  );
-  let saved = 0;
-  for (const { discord_user_id: id } of rows) {
-    const user = await client.users.fetch(id).catch(() => undefined);
-    if (user) {
-      await rememberDiscordUser(user);
-      saved++;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-  }
-  if (rows.length) console.log(`[control] saved Discord names for ${saved} of ${rows.length} users`);
+// Runs a slow action after the reply, logging a failure instead of losing it.
+function background(what: string, task: () => Promise<unknown>): void {
+  task().catch((err) => console.error(`[control] ${what} failed: ${err instanceof Error ? err.message : err}`));
 }
 
 export function startControlServer(client: Client): void {
@@ -396,9 +337,6 @@ export function startControlServer(client: Client): void {
     if (token) console.error("[control] CONTROL_TOKEN must be at least 32 characters; control API off");
     return;
   }
-  setTimeout(() => {
-    backfillNames(client).catch((err) => console.error(`[control] name backfill: ${err instanceof Error ? err.message : err}`));
-  }, 30_000);
   const port = Number(process.env.CONTROL_PORT) || 4300;
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const reply = (code: number, body: unknown) => {

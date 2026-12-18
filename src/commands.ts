@@ -4,6 +4,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type Client,
   EmbedBuilder,
@@ -35,9 +36,10 @@ import {
 } from "./servers.js";
 import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
 import { recordEvent } from "./telemetry.js";
-import { listGames, rememberDiscordUser, removeLink, scanLibrary, setLink } from "./tracker.js";
+import { getDmAlerts, listGames, removeLink, scanLibrary, STOP_DM_BUTTON, setDmAlerts, setLink } from "./tracker.js";
 
 const LINK_BUTTON = "link";
+const DM_ON_BUTTON = "dm-alerts:on";
 const LINK_MODAL = "linkmodal";
 const LINK_INPUT = "steam";
 const PERFECT_COLOR = 0x66c0f4;
@@ -53,6 +55,8 @@ const PERSONAL_COMMANDS = [
     ),
   new SlashCommandBuilder().setName("perfect").setDescription("List your 100% games, and the ones that lost it"),
   new SlashCommandBuilder().setName("unlink").setDescription("Stop all alerts and delete your data from the bot"),
+  new SlashCommandBuilder().setName("alerts").setDescription("Turn alerts in your DMs on or off"),
+  new SlashCommandBuilder().setName("help").setDescription("How PanicPunch works and how to set it up"),
   new SlashCommandBuilder()
     .setName("preview")
     .setDescription("See a sample of what I send")
@@ -100,12 +104,22 @@ const SERVER_COMMANDS = [
 
 export const COMMANDS = [...PERSONAL_COMMANDS, ...SERVER_COMMANDS];
 
-export function buildWelcomeMessage() {
+// Shown by /help, only to the person who asked. The bot never DMs anyone
+// who hasn't turned DM alerts on.
+export function buildHelpMessage() {
   const embed = new EmbedBuilder()
     .setColor(PERFECT_COLOR)
-    .setTitle("👋 Thanks for adding me!")
+    .setTitle("👋 How PanicPunch works")
     .setDescription(
-      "I'll message you when a Steam game you have at 100% adds new achievements.\n\nLink your Steam profile to start. Your profile and its **Game details** need to be public.",
+      [
+        "I tell you when a Steam game you have at 100% adds new achievements, so you know you've lost your 100%.",
+        "",
+        "**1.** Run `/link` here or in any chat, with your Steam profile link. Your profile and its **Game details** need to be public.",
+        "**2.** Choose where alerts go: press **DM me alerts** after linking (change it any time with `/alerts`), or use `/share` in a server that has me.",
+        "**3.** See your 100% games, and any that lost it, with `/perfect`.",
+        "",
+        "`/unlink` deletes everything I have about you.",
+      ].join("\n"),
     );
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId(LINK_BUTTON).setLabel("Link Steam").setEmoji("🔗").setStyle(ButtonStyle.Primary),
@@ -115,6 +129,62 @@ export function buildWelcomeMessage() {
       .setURL("https://steamcommunity.com/my/edit/settings"),
   );
   return { embeds: [embed], components: [row] };
+}
+
+// The only way DMs get turned on: a clearly labelled button the person presses.
+function dmOnRow() {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(DM_ON_BUTTON)
+      .setLabel("DM me when a 100% game adds achievements")
+      .setEmoji("🔔")
+      .setStyle(ButtonStyle.Primary),
+  );
+}
+
+function dmOffRow() {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(STOP_DM_BUTTON).setLabel("Stop DM alerts").setStyle(ButtonStyle.Secondary),
+  );
+}
+
+async function renderAlerts(discordUserId: string) {
+  const on = await getDmAlerts(discordUserId);
+  if (on === undefined) {
+    return { content: "Link your Steam profile with `/link` first.", components: [] };
+  }
+  return on
+    ? { content: "🔔 DM alerts are **on**. I'll DM you when a game you have at 100% adds achievements.", components: [dmOffRow()] }
+    : {
+        content:
+          "🔕 DM alerts are **off**. Lost games still show up in `/perfect`, and in servers where you use `/share`.",
+        components: [dmOnRow()],
+      };
+}
+
+// Pressed by the person themselves, so the one confirmation DM is asked for.
+async function handleDmButton(interaction: ButtonInteraction): Promise<void> {
+  const on = interaction.customId === DM_ON_BUTTON;
+  if (!(await setDmAlerts(interaction.user.id, on))) {
+    await interaction.editReply("Link your Steam profile with `/link` first.");
+    return;
+  }
+  if (!on) {
+    await interaction.editReply("🔕 DM alerts are off. Turn them back on any time with `/alerts`.");
+    return;
+  }
+  const sent = await interaction.user
+    .send("🔔 DM alerts are on. I'll message you here when a game you have at 100% adds achievements. Turn them off any time with `/alerts`.")
+    .then(() => true)
+    .catch(() => false);
+  if (!sent) {
+    await setDmAlerts(interaction.user.id, false);
+  }
+  await interaction.editReply(
+    sent
+      ? "🔔 Done. I sent you a DM to check it works."
+      : "⚠️ I couldn't DM you, so DM alerts stay off. Allow DMs from apps (or from a server we share), then press the button again.",
+  );
 }
 
 function buildLinkModal(): ModalBuilder {
@@ -161,22 +231,16 @@ async function handleLink(
   }
   startLinkCooldown(interaction.user.id);
   await setLink(interaction.user.id, profile);
-  void rememberDiscordUser(interaction.user);
   recordEvent("link", { user: interaction.user.id, guild: interaction.guildId, detail: { steamId: profile.steamId, name: profile.name } });
-  await interaction.editReply(
-    `🔗 Linked to **${profile.name}**. Looking for your 100% games, this can take a few minutes…`,
-  );
-
-  // Sent now so closed DMs surface here, not when an alert goes missing.
-  const canDm = await interaction.user
-    .send(
-      `👋 You're linked to **${profile.name}** on Steam. I'll message you here if a game you have at 100% adds achievements.`,
-    )
-    .then(() => true)
-    .catch(() => false);
-  const dmWarning = canDm
-    ? ""
-    : "\n\n⚠️ I couldn't DM you, so alerts won't arrive. Allow DMs from a server we share, then run `/link` again.";
+  const dmOn = (await getDmAlerts(interaction.user.id)) === true;
+  const dmLine = dmOn
+    ? "\n\n🔔 Alerts come to your DMs. Change that with `/alerts`."
+    : "\n\nWhere should alerts go? Press the button to get them in your DMs, or use `/share` in a server that has me.";
+  const components = dmOn ? [] : [dmOnRow()];
+  await interaction.editReply({
+    content: `🔗 Linked to **${profile.name}**. Looking for your 100% games, this can take a few minutes…${dmLine}`,
+    components,
+  });
 
   let status;
   try {
@@ -192,7 +256,12 @@ async function handleLink(
   }
   const channelId = interaction.guildId ? await getServerChannel(interaction.guildId) : undefined;
   const shareHint = channelId ? `\n\nWant posts in <#${channelId}> too? Use \`/share\`.` : "";
-  await interaction.editReply(`🔗 Linked to **${profile.name}**. ${status}${shareHint}${dmWarning}`);
+  // The button may have been pressed meanwhile.
+  const dmNow = (await getDmAlerts(interaction.user.id)) === true;
+  await interaction.editReply({
+    content: `🔗 Linked to **${profile.name}**. ${status}${shareHint}${dmNow ? "\n\n🔔 Alerts come to your DMs. Change that with `/alerts`." : dmLine}`,
+    components: dmNow ? [] : components,
+  });
 }
 
 async function handleChannel(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -278,6 +347,12 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
     case "share":
       await interaction.editReply(await renderShare(interaction.guildId!, interaction.user.id));
       return;
+    case "alerts":
+      await interaction.editReply(await renderAlerts(interaction.user.id));
+      return;
+    case "help":
+      await interaction.editReply(buildHelpMessage());
+      return;
     case "channel":
       return handleChannel(interaction);
     case "preview":
@@ -285,12 +360,11 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
   }
 }
 
-// History for the admin panel. Never allowed to break the command itself.
+// Usage counts for the admin panel, not tied to anyone. Never allowed to
+// break the command itself.
 function recordCommand(interaction: ChatInputCommandInteraction): void {
   try {
-    void rememberDiscordUser(interaction.user);
     recordEvent("command", {
-      user: interaction.user.id,
       guild: interaction.guildId,
       detail: {
         name: interaction.commandName,
@@ -327,10 +401,17 @@ export function registerCommands(client: Client): void {
       interaction.isButton() && interaction.guildId !== null && interaction.customId.startsWith(`${SHARE_PREFIX}:`);
     const isLinkButton = interaction.isButton() && interaction.customId === LINK_BUTTON;
     const isLinkModal = interaction.isModalSubmit() && interaction.customId === LINK_MODAL;
-    if (!interaction.isChatInputCommand() && !isPage && !isShare && !isLinkButton && !isLinkModal) {
+    const isDmButton =
+      interaction.isButton() && (interaction.customId === DM_ON_BUTTON || interaction.customId === STOP_DM_BUTTON);
+    if (!interaction.isChatInputCommand() && !isPage && !isShare && !isLinkButton && !isLinkModal && !isDmButton) {
       return;
     }
     try {
+      if (isDmButton) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await handleDmButton(interaction);
+        return;
+      }
       if (isLinkButton) {
         // A modal has to be the first response, so no defer here.
         await interaction.showModal(buildLinkModal());

@@ -1,6 +1,8 @@
 # achievement-bot
 
-A Discord bot that DMs you when a Steam game you have at 100% adds new achievements, so you know you've lost your 100%. Anyone can use it: each person links their own Steam profile.
+A Discord bot that tells you when a Steam game you have at 100% adds new achievements, so you know you've lost your 100%. Anyone can use it: each person links their own Steam profile.
+
+After adding it, type `/link` in any chat: commands work in DMs, group chats and servers, and only you see the replies.
 
 [Add it to Discord](https://discord.com/oauth2/authorize?client_id=1582826463919341630) or [join the support server](https://discord.gg/q7Xn47UC44).
 
@@ -9,11 +11,13 @@ A Discord bot that DMs you when a Steam game you have at 100% adds new achieveme
 
 ## Commands
 
-- `/link steam:` takes a profile link, a custom URL name or a SteamID64. It finds every game you have at 100% and starts watching them. Running it again with another profile replaces the first one.
+- `/link steam:` takes a profile link, a custom URL name or a SteamID64. It finds every game you have at 100% and starts watching them. Running it again with another profile replaces the first one. The reply has a **DM me when a 100% game adds achievements** button: alerts only come by DM if you press it.
+- `/alerts` turns DM alerts on or off. Every alert DM also has a **Stop DM alerts** button.
+- `/help` explains how to set it up.
 - `/perfect` shows your 100% games with their cover art and playtime, five to a page. Tabs sort them by name, achievement count or playtime, or show the ones that lost their 100%.
 - `/unlink` stops the alerts and deletes your data.
 - `/share` chooses what the bot posts about you in the server you're in. Both options are off until you turn them on:
-  - get pinged in the channel instead of a DM when a game loses its 100%
+  - get pinged in the channel when a game loses its 100%, instead of (or without) a DM
   - post your new 100% games so everyone can celebrate
 - `/channel set` and `/channel off` pick the channel for those posts, or stop them. They need the Manage Server permission.
 - `/preview` shows a sample of either message: a lost 100% or a new one. It's posted in the server's channel if you turned that message on there with `/share`, and sent as a DM otherwise. Each works once a minute.
@@ -23,10 +27,11 @@ Your Steam profile and its **Game details** have to be public. Steam data is pub
 ## How it works
 
 - **Finding 100% games**: on `/link`, and every 6 hours after that, the bot reads your library and records the games you've completed. This never sends a lost alert, so games that lost their 100% before you linked aren't reported.
-- **Spotting new achievements**: every hour it fetches the achievement list of each watched game, once per game however many people have it. If the list has something you didn't have unlocked, it checks your own progress. You only get a DM if a new achievement is really locked for you.
-- **First scan**: you get a DM when the bot has looked through your whole library. If a restart cuts the scan off, it starts again right away.
-- **One alert per loss**: after the DM, the game shows as lost and isn't checked again until you get back to 100%, which the next 6-hour scan picks up.
-- **Posting in servers**: `/share` and `/channel` only work where the bot itself is in the server, because it posts there. If it can't post a lost 100% (the channel is gone, or you left the server), you get the DM instead.
+- **Spotting new achievements**: every hour it fetches the achievement list of each watched game, once per game however many people have it. If the list has something you didn't have unlocked, it checks your own progress. You only get an alert if a new achievement is really locked for you.
+- **First scan**: the `/link` reply shows when the bot has looked through your whole library, and `/perfect` says so until it has. If a restart cuts the scan off, it starts again right away.
+- **One alert per loss**: after the alert, the game shows as lost and isn't checked again until you get back to 100%, which the next 6-hour scan picks up. With DM alerts off and nothing shared in a server, lost games just show up in `/perfect`.
+- **DMs**: the bot only DMs people who pressed the button, and only about their own games: no welcome message, no announcements. Games that change in the same hourly check come as one DM, and DMs to different people are spaced out. This follows Discord's Developer Policy, which needs explicit permission to message someone.
+- **Posting in servers**: `/share` and `/channel` only work where the bot itself is in the server, because it posts there. If it can't post a lost 100% (the channel is gone, or you left the server), you get a DM instead if you turned those on.
 - **Celebrating**: if you share your new 100% games, the bot checks what you played recently every 30 minutes, so posts don't wait for the 6-hour scan. Games you finished before turning it on are never posted, and one scan posts at most five.
 - **Retired achievements** that can no longer be earned don't count against your 100%.
 - If Steam or Discord fails, or your profile goes private, nothing changes and the next check tries again.
@@ -55,11 +60,11 @@ npm run dev                                            # needs a reachable DATAB
 docker compose -f docker-compose.local.yml up --build  # or: bot + throwaway Postgres
 ```
 
-To let people add the bot to their own account, enable **User Install** under Installation in the Developer Portal. They don't need to share a server with it to get DMs. `/link` sends a DM straight away and warns if it can't.
+To let people add the bot to their own account, enable **User Install** under Installation in the Developer Portal. They don't need to share a server with it to get DMs. Pressing the DM button sends one DM straight away and warns if it can't.
 
-### Welcome message
+### Install counts
 
-When someone adds the bot, it DMs them a welcome with a **Link Steam** button. Discord reports installs only over HTTP, so this needs a public HTTPS address that forwards `/discord/events` to the bot's port 4100 (change it with `PORT`). Without one, everything else still works.
+Discord reports when someone adds the bot over HTTP. The bot only counts these (it doesn't message anyone), so this needs a public HTTPS address that forwards `/discord/events` to the bot's port 4100 (change it with `PORT`). Without one, everything else still works.
 
 With Caddy, on the same Docker network:
 
@@ -86,9 +91,9 @@ src/
   tracker.ts   tables, library scan, hourly check
   alert.ts     the "100% lost" and "100% complete" messages
   servers.ts   server channel, /share choices, posting in servers
-  commands.ts  slash commands, and the welcome message
+  commands.ts  slash commands, /help, and the DM alert buttons
   perfect.ts   the /perfect pages
   format.ts    number and playtime formatting
   limits.ts    /link cooldown and the scan queue
-  webhook.ts   receives Discord's "app added" events and sends the welcome
+  webhook.ts   receives Discord's "app added" events and counts them
 ```

@@ -1,4 +1,4 @@
-import { type Client, DiscordAPIError } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client, DiscordAPIError } from "discord.js";
 import { buildAlert, buildCelebration, type FinishedGame } from "./alert.js";
 import { getPool } from "./db.js";
 import { withScanSlot } from "./limits.js";
@@ -60,9 +60,12 @@ export async function ensureTables(): Promise<void> {
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS recent_at timestamptz;
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS linked_at timestamptz;
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS fully_scanned boolean NOT NULL DEFAULT false;
-    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS discord_name text;
-    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS discord_global_name text;
-    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS discord_avatar text;
+    ALTER TABLE steam_link DROP COLUMN IF EXISTS discord_name;
+    ALTER TABLE steam_link DROP COLUMN IF EXISTS discord_global_name;
+    ALTER TABLE steam_link DROP COLUMN IF EXISTS discord_avatar;
+    -- Alerts by DM only for people who turned them on. Everyone linked before
+    -- the button existed was told at /link that alerts come by DM.
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS dm_alerts boolean NOT NULL DEFAULT true;
     CREATE TABLE IF NOT EXISTS perfect_game (
       discord_user_id text NOT NULL REFERENCES steam_link ON DELETE CASCADE,
       app_id integer NOT NULL,
@@ -90,37 +93,31 @@ export async function getLink(discordUserId: string): Promise<(SteamLink & { ful
   );
 }
 
-// Keeps the linked user's Discord name and avatar for the admin panel, so it
-// never has to ask Discord. Does nothing for people who aren't linked.
-export async function rememberDiscordUser(user: {
-  id: string;
-  username: string;
-  globalName: string | null;
-  displayAvatarURL: (options?: { size?: number }) => string;
-}): Promise<void> {
-  try {
-    await getPool().query(
-      `UPDATE steam_link SET discord_name = $2, discord_global_name = $3, discord_avatar = $4
-       WHERE discord_user_id = $1
-         AND (discord_name, discord_global_name, discord_avatar) IS DISTINCT FROM ($2, $3, $4)`,
-      [user.id, user.username, user.globalName, user.displayAvatarURL({ size: 64 })],
-    );
-  } catch (err) {
-    console.error(`[link] saving Discord name: ${err instanceof Error ? err.message : err}`);
-  }
+// Whether alerts may go to this person's DMs. Only ever true after they
+// pressed the button (or linked before it existed); undefined when not linked.
+export async function getDmAlerts(discordUserId: string): Promise<boolean | undefined> {
+  const { rows } = await getPool().query("SELECT dm_alerts FROM steam_link WHERE discord_user_id = $1", [discordUserId]);
+  return rows[0]?.dm_alerts;
+}
+
+export async function setDmAlerts(discordUserId: string, on: boolean): Promise<boolean> {
+  const result = await getPool().query("UPDATE steam_link SET dm_alerts = $2 WHERE discord_user_id = $1", [discordUserId, on]);
+  return (result.rowCount ?? 0) > 0;
 }
 
 export async function setLink(discordUserId: string, profile: SteamProfile): Promise<void> {
   const pool = getPool();
+  // Switching accounts keeps the DM choice; a first link starts with DMs off.
+  const dmAlerts = (await getDmAlerts(discordUserId)) ?? false;
   // A different account starts from scratch; relinking the same one keeps its games.
   await pool.query("DELETE FROM steam_link WHERE discord_user_id = $1 AND steam_id <> $2", [
     discordUserId,
     profile.steamId,
   ]);
   await pool.query(
-    `INSERT INTO steam_link (discord_user_id, steam_id, name, scanned_at, linked_at) VALUES ($1, $2, $3, now(), now())
+    `INSERT INTO steam_link (discord_user_id, steam_id, name, scanned_at, linked_at, dm_alerts) VALUES ($1, $2, $3, now(), now(), $4)
      ON CONFLICT (discord_user_id) DO UPDATE SET name = excluded.name, scanned_at = now(), fully_scanned = false`,
-    [discordUserId, profile.steamId, profile.name],
+    [discordUserId, profile.steamId, profile.name, dmAlerts],
   );
 }
 
@@ -167,14 +164,13 @@ export async function scanLibrary(link: SteamLink, client?: Client, recentOnly =
       });
     }
     if (shared && !recentOnly) {
-      const first = await getPool().query(
+      // No message about it: /link's reply says so, and /perfect stops
+      // saying "still looking" once this is set.
+      await getPool().query(
         `UPDATE steam_link SET fully_scanned = true
          WHERE discord_user_id = $1 AND steam_id = $2 AND NOT fully_scanned`,
         [link.discordUserId, link.steamId],
       );
-      if (client && first.rowCount) {
-        await sendScanDone(client, link.discordUserId);
-      }
     }
     return shared;
   } catch (err) {
@@ -188,22 +184,6 @@ export async function scanLibrary(link: SteamLink, client?: Client, recentOnly =
     if (client && finished.length > 0) {
       await celebrate(client, link, finished);
     }
-  }
-}
-
-// Only after someone's first full scan. It can take a while, or finish after a
-// restart, when the reply to /link can't be updated anymore.
-async function sendScanDone(client: Client, discordUserId: string): Promise<void> {
-  try {
-    const count = (await listGames(discordUserId)).filter((g) => !g.lostAt).length;
-    const user = await client.users.fetch(discordUserId);
-    await user.send(
-      count > 0
-        ? `✅ I'm done looking through your library. I'm watching **${count} game${count === 1 ? "" : "s"}** you have at 100%. See them with \`/perfect\`.`
-        : "✅ I'm done looking through your library. You don't have any games at 100% yet, but I'll pick up new ones automatically.",
-    );
-  } catch (err) {
-    console.error(`[scan] can't DM ${discordUserId}: ${err instanceof Error ? err.message : err}`);
   }
 }
 
@@ -296,6 +276,20 @@ async function isComplete(progress: Map<string, number>, appId: number): Promise
   return current.length > 0 && getLocked(progress, current).length === 0;
 }
 
+// Alerts that go by DM are collected during a check and sent at the end, one
+// message per person however many of their games changed, and spaced out so
+// the bot never sends a burst of DMs.
+interface DmAlert {
+  appId: number;
+  game: string;
+  added: number;
+  unlocked: number;
+  message: Awaited<ReturnType<typeof buildAlert>>;
+}
+type DmQueue = Map<string, DmAlert[]>;
+const DM_GAP_MS = 2_000;
+const MAX_EMBEDS = 10;
+
 interface PerfectRow {
   discord_user_id: string;
   steam_id: string;
@@ -307,20 +301,34 @@ interface PerfectRow {
 // lists something a player's record lacks do we look at that player.
 export async function checkGames(client: Client): Promise<void> {
   const { rows } = await getPool().query("SELECT DISTINCT app_id FROM perfect_game WHERE lost_at IS NULL");
-  for (const { app_id: appId } of rows as { app_id: number }[]) {
-    try {
-      await checkGame(client, appId);
-    } catch (err) {
-      console.error(`[check] app ${appId}: ${err instanceof Error ? err.message : err}`);
-      if (isRateLimit(err)) {
-        return;
+  const dms: DmQueue = new Map();
+  try {
+    for (const { app_id: appId } of rows as { app_id: number }[]) {
+      try {
+        await checkGameInto(client, appId, dms);
+      } catch (err) {
+        console.error(`[check] app ${appId}: ${err instanceof Error ? err.message : err}`);
+        if (isRateLimit(err)) {
+          return;
+        }
       }
+      await pace();
     }
-    await pace();
+  } finally {
+    await sendDmAlerts(client, dms);
   }
 }
 
 export async function checkGame(client: Client, appId: number): Promise<void> {
+  const dms: DmQueue = new Map();
+  try {
+    await checkGameInto(client, appId, dms);
+  } finally {
+    await sendDmAlerts(client, dms);
+  }
+}
+
+async function checkGameInto(client: Client, appId: number, dms: DmQueue): Promise<void> {
   const current = await getGameAchievements(appId);
   if (current.length === 0) {
     // Every watched game has achievements, so this is Steam misbehaving.
@@ -339,7 +347,7 @@ export async function checkGame(client: Client, appId: number): Promise<void> {
       continue;
     }
     try {
-      await checkPlayer(client, appId, row, current);
+      await checkPlayer(client, appId, row, current, dms);
     } catch (err) {
       if (isRateLimit(err)) {
         throw err;
@@ -352,7 +360,13 @@ export async function checkGame(client: Client, appId: number): Promise<void> {
   }
 }
 
-async function checkPlayer(client: Client, appId: number, row: PerfectRow, current: GameAchievement[]): Promise<void> {
+async function checkPlayer(
+  client: Client,
+  appId: number,
+  row: PerfectRow,
+  current: GameAchievement[],
+  dms: DmQueue,
+): Promise<void> {
   const progress = await getPlayerAchievements(row.steam_id, appId);
   if (!progress) {
     return;
@@ -381,28 +395,74 @@ async function checkPlayer(client: Client, appId: number, row: PerfectRow, curre
     };
     posted = (await postInServer(client, target, row.discord_user_id, ping)) || posted;
   }
-  let delivered = posted ? "channel" : "dm";
-  try {
-    // Also when every channel failed: an alert should never just disappear.
-    if (!posted) {
-      const user = await client.users.fetch(row.discord_user_id);
-      await user.send(alert);
-    }
-  } catch (err) {
-    if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
-      throw err;
-    }
-    delivered = "undeliverable";
-    console.error(`[check] can't DM ${row.discord_user_id}: ${err.message}`);
+  if (posted) {
+    await markLost(row.discord_user_id, appId, "channel", row.name, locked.length, unlocked.length);
+    return;
   }
-  recordEvent("alert", {
-    user: row.discord_user_id,
-    detail: { appId, game: row.name, added: locked.length, unlocked: unlocked.length, delivered },
-  });
+  // Also when every channel failed: an alert should never just disappear.
+  const queued = dms.get(row.discord_user_id) ?? [];
+  queued.push({ appId, game: row.name, added: locked.length, unlocked: unlocked.length, message: alert });
+  dms.set(row.discord_user_id, queued);
+}
+
+async function markLost(discordUserId: string, appId: number, delivered: string, game: string, added: number, unlocked: number) {
+  recordEvent("alert", { user: discordUserId, detail: { appId, game, added, unlocked, delivered } });
   await getPool().query("UPDATE perfect_game SET lost_at = now() WHERE discord_user_id = $1 AND app_id = $2", [
-    row.discord_user_id,
+    discordUserId,
     appId,
   ]);
+}
+
+export const STOP_DM_BUTTON = "dm-alerts:off";
+
+async function sendDmAlerts(client: Client, dms: DmQueue): Promise<void> {
+  let first = true;
+  for (const [discordUserId, alerts] of dms) {
+    try {
+      const allowed = await getDmAlerts(discordUserId);
+      if (allowed === undefined) {
+        continue; // unlinked meanwhile
+      }
+      if (!allowed) {
+        // They chose no DMs: the game shows as lost in /perfect instead.
+        for (const a of alerts) await markLost(discordUserId, a.appId, "perfect", a.game, a.added, a.unlocked);
+        continue;
+      }
+      if (!first) {
+        await new Promise((resolve) => setTimeout(resolve, DM_GAP_MS));
+      }
+      first = false;
+      const shown = alerts.slice(0, MAX_EMBEDS);
+      const more = alerts.length - shown.length;
+      const stop = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId(STOP_DM_BUTTON).setLabel("Stop DM alerts").setStyle(ButtonStyle.Secondary),
+      );
+      const message =
+        alerts.length === 1
+          ? { ...alerts[0].message, components: [...alerts[0].message.components, stop] }
+          : {
+              content: `${alerts.length} of your 100% games just added achievements.${more > 0 ? ` The other ${more} are in \`/perfect\`.` : ""}`,
+              embeds: shown.flatMap((a) => a.message.embeds),
+              components: [stop],
+            };
+      let delivered = "dm";
+      try {
+        const user = await client.users.fetch(discordUserId);
+        await user.send(message);
+      } catch (err) {
+        if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
+          // Discord trouble: nothing is marked, so the next check tries again.
+          console.error(`[check] DM to ${discordUserId}: ${err instanceof Error ? err.message : err}`);
+          continue;
+        }
+        delivered = "undeliverable";
+        console.error(`[check] can't DM ${discordUserId}: ${err.message}`);
+      }
+      for (const a of alerts) await markLost(discordUserId, a.appId, delivered, a.game, a.added, a.unlocked);
+    } catch (err) {
+      console.error(`[check] alerts for ${discordUserId}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
 }
 
 async function rescanLibraries(client: Client): Promise<void> {
