@@ -10,6 +10,7 @@ import {
   getOwnedGames,
   getPlayerAchievements,
   getRecentGames,
+  isHidden,
   isRateLimit,
   pace,
   type SteamProfile,
@@ -30,6 +31,24 @@ const MAX_POSTS_PER_SCAN = 5;
 // requests. The most played games go first.
 const MAX_LIBRARY = 10_000;
 const MAX_TRACKED = 2_000;
+// A game whose achievements Steam won't show (marked private in the player's
+// library) is skipped for this long instead of being asked about, and logged,
+// on every scan.
+const HIDDEN_RETRY_MS = 24 * 60 * 60_000;
+const hiddenUntil = new Map<string, number>();
+const hiddenKey = (steamId: string, appId: number) => `${steamId}:${appId}`;
+function isKnownHidden(steamId: string, appId: number): boolean {
+  const until = hiddenUntil.get(hiddenKey(steamId, appId));
+  if (until !== undefined && until <= Date.now()) {
+    hiddenUntil.delete(hiddenKey(steamId, appId));
+    return false;
+  }
+  return until !== undefined;
+}
+function markHidden(steamId: string, appId: number, where: string): void {
+  hiddenUntil.set(hiddenKey(steamId, appId), Date.now() + HIDDEN_RETRY_MS);
+  console.log(`[${where}] ${steamId} app ${appId}: achievements hidden by the player, skipping for a day`);
+}
 // Unknown user, missing access, can't DM this user: retrying won't help.
 const UNDELIVERABLE = [10013, 50001, 50007, 50278];
 
@@ -201,7 +220,7 @@ async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedG
   const candidates = await findCompleteCandidates(
     link.steamId,
     games
-      .filter((g) => !tracked.has(g.appId))
+      .filter((g) => !tracked.has(g.appId) && !isKnownHidden(link.steamId, g.appId))
       .sort((a, b) => b.minutes - a.minutes)
       .slice(0, MAX_LIBRARY),
   );
@@ -234,7 +253,11 @@ async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedG
       if (isRateLimit(err)) {
         throw err;
       }
-      console.error(`[scan] ${link.steamId} app ${game.appId}: ${err instanceof Error ? err.message : err}`);
+      if (isHidden(err)) {
+        markHidden(link.steamId, game.appId, "scan");
+      } else {
+        console.error(`[scan] ${link.steamId} app ${game.appId}: ${err instanceof Error ? err.message : err}`);
+      }
     }
     await pace();
   }
@@ -343,7 +366,7 @@ async function checkGameInto(client: Client, appId: number, dms: DmQueue): Promi
   );
   for (const row of rows as PerfectRow[]) {
     const known = new Set(row.achievements);
-    if (current.every((a) => known.has(a.id))) {
+    if (current.every((a) => known.has(a.id)) || isKnownHidden(row.steam_id, appId)) {
       continue;
     }
     try {
@@ -354,7 +377,11 @@ async function checkGameInto(client: Client, appId: number, dms: DmQueue): Promi
       }
       // Private profile, Steam or Discord trouble: the record is unchanged,
       // so the next check tries again.
-      console.error(`[check] ${row.steam_id} app ${appId}: ${err instanceof Error ? err.message : err}`);
+      if (isHidden(err)) {
+        markHidden(row.steam_id, appId, "check");
+      } else {
+        console.error(`[check] ${row.steam_id} app ${appId}: ${err instanceof Error ? err.message : err}`);
+      }
     }
     await pace();
   }

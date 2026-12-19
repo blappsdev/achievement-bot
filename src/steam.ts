@@ -40,6 +40,12 @@ export function isRateLimit(err: unknown): boolean {
   return err instanceof SteamError && err.status === 429;
 }
 
+// Steam won't show this player's achievements for this game: their game
+// details are private, or just this game is marked private in their library.
+export function isHidden(err: unknown): boolean {
+  return err instanceof SteamError && err.status === 403;
+}
+
 function apiKey(): string {
   const key = process.env.STEAM_API_KEY;
   if (!key) {
@@ -64,10 +70,22 @@ async function request<T>(
   }
   recordSteamCall(method, res.status, Date.now() - started);
   if (!res.ok) {
-    // Never include the URL: it carries the API key.
-    throw new SteamError(res.status, `${method} returned HTTP ${res.status}`);
+    // Never include the URL: it carries the API key. Steam's own reason, when
+    // it gives one, says more than the status.
+    const reason = await errorReason(res);
+    throw new SteamError(res.status, `${method} returned HTTP ${res.status}${reason ? ` (${reason})` : ""}`);
   }
   return (await res.json()) as T;
+}
+
+async function errorReason(res: Response): Promise<string | undefined> {
+  try {
+    const body = (await res.json()) as { playerstats?: { error?: unknown }; error?: unknown };
+    const reason = body.playerstats?.error ?? body.error;
+    return typeof reason === "string" ? reason.slice(0, 200) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Accepts a profile URL, a custom URL name or a SteamID64.
