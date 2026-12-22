@@ -4,6 +4,7 @@
 const LINK_RETRY_MS = 10_000;
 const LINK_COOLDOWN_MS = 5 * 60_000;
 const PREVIEW_COOLDOWN_MS = 60_000;
+const ADD_COOLDOWN_MS = 5_000;
 const MAX_SCANS = 2;
 const MAX_WAITING = 20;
 
@@ -28,6 +29,25 @@ export function claimLink(discordUserId: string): number {
 
 export function startLinkCooldown(discordUserId: string): void {
   linkAllowedAt.set(discordUserId, Date.now() + LINK_COOLDOWN_MS);
+}
+
+const addAllowedAt = new Map<string, number>();
+
+// Claims an /add, a few Steam requests each. Returns the seconds to wait if
+// it's too soon.
+export function claimAdd(discordUserId: string): number {
+  const now = Date.now();
+  for (const [id, at] of addAllowedAt) {
+    if (at <= now) {
+      addAllowedAt.delete(id);
+    }
+  }
+  const allowedAt = addAllowedAt.get(discordUserId);
+  if (allowedAt) {
+    return Math.ceil((allowedAt - now) / 1000);
+  }
+  addAllowedAt.set(discordUserId, now + ADD_COOLDOWN_MS);
+  return 0;
 }
 
 const previewAllowedAt = new Map<string, number>();

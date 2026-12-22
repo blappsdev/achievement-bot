@@ -286,3 +286,62 @@ export async function getArtwork(appIds: number[]): Promise<Map<number, { banner
   }
   return artwork;
 }
+
+export interface StoreGame {
+  appId: number;
+  name: string;
+}
+
+const STORE = "https://store.steampowered.com";
+// /add's autocomplete asks on every keystroke, so answers are kept a while.
+const SEARCH_CACHE_MS = 10 * 60_000;
+const SEARCH_CACHE_MAX = 500;
+const searchCache = new Map<string, { at: number; games: StoreGame[] }>();
+
+// Games on the Steam store matching `term`, an exact name first, then the
+// store's order. Delisted games
+// aren't there; /add takes an app id or store link for those.
+export async function searchGames(term: string): Promise<StoreGame[]> {
+  const key = term.trim().toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.at < SEARCH_CACHE_MS) {
+    return cached.games;
+  }
+  const method = "storesearch";
+  const started = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(`${STORE}/api/storesearch/?${new URLSearchParams({ term: key, l: "english", cc: "US" })}`, {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    recordSteamCall(method, 0, Date.now() - started);
+    throw err;
+  }
+  recordSteamCall(method, res.status, Date.now() - started);
+  if (!res.ok) {
+    throw new SteamError(res.status, `${method} returned HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as { items?: { type?: string; id?: number; name?: string }[] };
+  const games = (body.items ?? [])
+    .filter((i) => i.type === "app" && i.id && i.name)
+    .map((i) => ({ appId: i.id!, name: i.name! }))
+    // The store can rank a game's DLC above the game itself.
+    .sort((a, b) => Number(b.name.toLowerCase() === key) - Number(a.name.toLowerCase() === key));
+  if (searchCache.size >= SEARCH_CACHE_MAX) {
+    searchCache.clear();
+  }
+  searchCache.set(key, { at: Date.now(), games });
+  return games;
+}
+
+// The game's store name. Undefined when the store doesn't know the app id.
+export async function getGameName(appId: number): Promise<string | undefined> {
+  const { response } = await request<{ response: { store_items?: { success?: number; name?: string }[] } }>(
+    "IStoreBrowseService/GetItems/v1",
+    { input_json: JSON.stringify({ ids: [{ appid: appId }], context: { language: "english", country_code: "US" } }) },
+    { keyless: true },
+  );
+  const item = response.store_items?.[0];
+  return item?.success === 1 ? item.name : undefined;
+}
