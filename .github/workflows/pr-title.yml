@@ -1,0 +1,46 @@
+name: PR title
+
+# Runs on `opened` only. That is deliberate: the title is seeded once, so any
+# edit made afterwards sticks instead of being overwritten on the next push.
+on:
+  pull_request:
+    types: [opened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  set-title:
+    name: Set title from branch name
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Derive the title and apply it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # One or more ticket keys, each followed by a hyphen:
+          # feat/BLAPP-42-slug, or feat/BLAPP-219-BLAPP-220-slug for a PR
+          # that covers several tickets (the first is the primary one).
+          if [[ ! "$BRANCH" =~ ^(feat|fix|chore|refactor|spike)/((BLAPP-[0-9]+-)+)(.+)$ ]]; then
+            echo "Branch '$BRANCH' doesn't match the naming pattern."
+            echo "Leaving GitHub's default title alone."
+            exit 0
+          fi
+
+          type="${BASH_REMATCH[1]}"
+          slug="${BASH_REMATCH[4]}"
+
+          # Hyphens become spaces. The ticket keys are dropped on purpose:
+          # with squash-only merging and "PR title as commit message",
+          # whatever is in the title is what lands on main, and BLAPP-42 is
+          # noise there.
+          title="$type: ${slug//-/ }"
+
+          echo "Setting PR #$PR_NUMBER title to: $title"
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --title "$title"
