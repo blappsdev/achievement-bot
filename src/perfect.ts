@@ -92,7 +92,11 @@ export async function renderPerfect(discordUserId: string, customId = "") {
         inline: true,
       },
     );
-  if (!link.fullyScanned) {
+  if (link.gamesPrivate) {
+    summary.setDescription(
+      "🔒 Your Steam **Game details** are private, so I only watch the games you add with `/add`.",
+    );
+  } else if (!link.fullyScanned) {
     summary.setDescription("🔎 I'm still looking through your library, so more games will show up here.");
   } else if (shown.length === 0) {
     summary.setDescription(empty);
@@ -108,7 +112,7 @@ export async function renderPerfect(discordUserId: string, customId = "") {
       .setDescription(
         g.lostAt
           ? `💔 Lost 100% <t:${Math.floor(g.lostAt.getTime() / 1000)}:R>${playtime}`
-          : `🏆 **${fmt(g.total)}** achievement${g.total === 1 ? "" : "s"}${playtime}`,
+          : `🏆 **${fmt(g.total)}** achievement${g.total === 1 ? "" : "s"}${playtime}${g.unverified ? "  ·  ✋ added by you" : ""}`,
       );
     const art = artwork.get(g.appId);
     const thumbnail = art?.cover ?? art?.banner;

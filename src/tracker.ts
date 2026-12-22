@@ -8,6 +8,7 @@ import {
   type GameAchievement,
   getGameAchievements,
   getFriends,
+  getGameName,
   getOwnedGames,
   getPlayerAchievements,
   getRecentGames,
@@ -65,6 +66,9 @@ export interface TrackedGame {
   name: string;
   total: number;
   lostAt: Date | null;
+  // Added with /add while the player's game details were private, so Steam
+  // never confirmed it.
+  unverified: boolean;
 }
 
 export async function ensureTables(): Promise<void> {
@@ -100,13 +104,20 @@ export async function ensureTables(): Promise<void> {
     -- Families. That costs many calls, so it's done once per account; after
     -- it, borrowed games are caught in recently played while they're played.
     ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS borrowed_at timestamptz;
+    -- Game details private as of the last full scan: only /add finds games.
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS games_private boolean NOT NULL DEFAULT false;
+    -- Taken on the player's word (see TrackedGame.unverified). achievements
+    -- is then the game's whole list when it was added.
+    ALTER TABLE perfect_game ADD COLUMN IF NOT EXISTS unverified boolean NOT NULL DEFAULT false;
   `);
   // First scans the last shutdown cut off. Due right away, not in six hours.
   await getPool().query("UPDATE steam_link SET scanned_at = NULL WHERE NOT fully_scanned");
 }
 
 // fullyScanned is false until the whole library has been looked through once.
-export async function getLink(discordUserId: string): Promise<(SteamLink & { fullyScanned: boolean }) | undefined> {
+export async function getLink(
+  discordUserId: string,
+): Promise<(SteamLink & { fullyScanned: boolean; gamesPrivate: boolean }) | undefined> {
   const { rows } = await getPool().query("SELECT * FROM steam_link WHERE discord_user_id = $1", [discordUserId]);
   return (
     rows[0] && {
@@ -114,6 +125,7 @@ export async function getLink(discordUserId: string): Promise<(SteamLink & { ful
       steamId: rows[0].steam_id,
       name: rows[0].name,
       fullyScanned: rows[0].fully_scanned,
+      gamesPrivate: rows[0].games_private,
     }
   );
 }
@@ -144,6 +156,13 @@ export async function setLink(discordUserId: string, profile: SteamProfile): Pro
      ON CONFLICT (discord_user_id) DO UPDATE SET name = excluded.name, scanned_at = now(), fully_scanned = false`,
     [discordUserId, profile.steamId, profile.name, dmAlerts],
   );
+}
+
+export async function setGamesPrivate(discordUserId: string, gamesPrivate: boolean): Promise<void> {
+  await getPool().query("UPDATE steam_link SET games_private = $2 WHERE discord_user_id = $1", [
+    discordUserId,
+    gamesPrivate,
+  ]);
 }
 
 export async function removeLink(discordUserId: string): Promise<boolean> {
@@ -211,11 +230,17 @@ async function friendsUnsearched(link: SteamLink): Promise<boolean> {
 // Games that lost their 100% first, then alphabetical.
 export async function listGames(discordUserId: string): Promise<TrackedGame[]> {
   const { rows } = await getPool().query(
-    `SELECT app_id, name, cardinality(achievements) AS total, lost_at FROM perfect_game
+    `SELECT app_id, name, cardinality(achievements) AS total, lost_at, unverified FROM perfect_game
      WHERE discord_user_id = $1 ORDER BY lost_at DESC NULLS LAST, lower(name)`,
     [discordUserId],
   );
-  return rows.map((r) => ({ appId: r.app_id, name: r.name, total: r.total, lostAt: r.lost_at }));
+  return rows.map((r) => ({
+    appId: r.app_id,
+    name: r.name,
+    total: r.total,
+    lostAt: r.lost_at,
+    unverified: r.unverified,
+  }));
 }
 
 const unlockedIds = (progress: Map<string, number>) => [...progress].filter(([, at]) => at > 0).map(([id]) => id);
@@ -243,6 +268,9 @@ export async function scanLibrary(link: SteamLink, client?: Client, recentOnly =
         user: link.discordUserId,
         detail: { recentOnly, ms: Date.now() - started, found: finished.length, shared },
       });
+    }
+    if (!recentOnly) {
+      await setGamesPrivate(link.discordUserId, !shared);
     }
     if (shared && !recentOnly) {
       // No message about it: /link's reply says so, and /perfect stops
@@ -303,18 +331,7 @@ async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedG
     try {
       const progress = await getPlayerAchievements(link.steamId, game.appId);
       if (progress && (await isComplete(progress, game.appId))) {
-        // Selecting from steam_link drops the row if the user unlinked or
-        // switched accounts mid-scan. Nothing changes if another scan got here
-        // first, so a game is never celebrated twice.
-        const saved = await pool.query(
-          `INSERT INTO perfect_game (discord_user_id, app_id, name, achievements)
-           SELECT discord_user_id, $3, $4, $5 FROM steam_link WHERE discord_user_id = $1 AND steam_id = $2
-           ON CONFLICT (discord_user_id, app_id)
-           DO UPDATE SET name = excluded.name, achievements = excluded.achievements, lost_at = NULL
-           WHERE perfect_game.lost_at IS NOT NULL`,
-          [link.discordUserId, link.steamId, game.appId, game.name, unlockedIds(progress)],
-        );
-        if (saved.rowCount) {
+        if (await saveGame(link, game, unlockedIds(progress), false)) {
           finished.push({
             ...game,
             achievements: unlockedIds(progress).length,
@@ -342,6 +359,110 @@ async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedG
     ]);
   }
   return true;
+}
+
+// Records a 100% game, or one that's at 100% again. Selecting from steam_link
+// drops the row if the user unlinked or switched accounts meanwhile. Nothing
+// changes if the game is already tracked, so a game is never celebrated twice.
+// Returns whether it was saved.
+async function saveGame(
+  link: SteamLink,
+  game: { appId: number; name: string },
+  achievements: string[],
+  unverified: boolean,
+): Promise<boolean> {
+  const saved = await getPool().query(
+    `INSERT INTO perfect_game (discord_user_id, app_id, name, achievements, unverified)
+     SELECT discord_user_id, $3, $4, $5, $6 FROM steam_link WHERE discord_user_id = $1 AND steam_id = $2
+     ON CONFLICT (discord_user_id, app_id)
+     DO UPDATE SET name = excluded.name, achievements = excluded.achievements, unverified = excluded.unverified,
+       lost_at = NULL
+     WHERE perfect_game.lost_at IS NOT NULL`,
+    [link.discordUserId, link.steamId, game.appId, game.name, achievements, unverified],
+  );
+  return (saved.rowCount ?? 0) > 0;
+}
+
+export type AddResult =
+  | { kind: "added"; name: string; achievements: number; unverified: boolean }
+  | { kind: "incomplete"; name: string; unlocked: number; total: number }
+  | { kind: "not-played"; name: string }
+  | { kind: "no-achievements"; name: string }
+  | { kind: "already"; name: string }
+  | { kind: "full" }
+  | { kind: "unknown" };
+
+// /add: a game the scans missed. Steam has to confirm the 100% when it can.
+// When it can't (game details private, or just this game hidden), the player
+// is taken at their word and alerted when the game adds achievements.
+export async function addGame(link: SteamLink, appId: number, client: Client): Promise<AddResult> {
+  const [storeName, current] = await Promise.all([getGameName(appId), getGameAchievements(appId)]);
+  if (current.length === 0) {
+    return storeName ? { kind: "no-achievements", name: storeName } : { kind: "unknown" };
+  }
+  // Delisted games have achievements but no store page.
+  const name = storeName ?? `App ${appId}`;
+  const { rows } = await getPool().query(
+    "SELECT app_id, lost_at FROM perfect_game WHERE discord_user_id = $1",
+    [link.discordUserId],
+  );
+  if (rows.some((r) => r.app_id === appId && !r.lost_at)) {
+    return { kind: "already", name };
+  }
+  if (rows.filter((r) => !r.lost_at).length >= MAX_TRACKED) {
+    return { kind: "full" };
+  }
+  const regained = rows.some((r) => r.app_id === appId);
+
+  let progress;
+  try {
+    progress = await getPlayerAchievements(link.steamId, appId);
+  } catch (err) {
+    if (!isHidden(err)) {
+      throw err;
+    }
+    // Steam gives the same refusal for some games the player doesn't have,
+    // so it's only taken as hidden if the game is theirs to hide.
+    if (!(await canHide(link.steamId, appId))) {
+      return { kind: "not-played", name };
+    }
+    const saved = await saveGame(link, { appId, name }, current.map((a) => a.id), true);
+    recordEvent("add", { user: link.discordUserId, detail: { appId, game: name, unverified: true } });
+    return saved ? { kind: "added", name, achievements: current.length, unverified: true } : { kind: "already", name };
+  }
+  if (!progress) {
+    return { kind: "not-played", name };
+  }
+  if (!(await isComplete(progress, appId))) {
+    return { kind: "incomplete", name, unlocked: current.length - getLocked(progress, current).length, total: current.length };
+  }
+  const unlocked = unlockedIds(progress);
+  if (!(await saveGame(link, { appId, name }, unlocked, false))) {
+    return { kind: "already", name };
+  }
+  recordEvent("add", { user: link.discordUserId, detail: { appId, game: name, unverified: false } });
+  await celebrate(client, link, [
+    {
+      appId,
+      name,
+      minutes: 0,
+      achievements: unlocked.length,
+      finishedAt: new Date(Math.max(...progress.values()) * 1000),
+      regained,
+    },
+  ]);
+  return { kind: "added", name, achievements: unlocked.length, unverified: false };
+}
+
+// Whether Steam hiding this game's achievements is the player's doing: all
+// their game details are private, or the game is in their library or was
+// played lately (borrowed games only show there) but marked private.
+async function canHide(steamId: string, appId: number): Promise<boolean> {
+  const owned = await getOwnedGames(steamId);
+  if (!owned || owned.some((g) => g.appId === appId)) {
+    return true;
+  }
+  return ((await getRecentGames(steamId)) ?? []).some((g) => g.appId === appId);
 }
 
 async function celebrate(client: Client, link: SteamLink, finished: FinishedGame[]): Promise<void> {
@@ -398,6 +519,7 @@ interface PerfectRow {
   steam_id: string;
   name: string;
   achievements: string[];
+  unverified: boolean;
 }
 
 // One request per distinct game, however many users have it. Only when a game
@@ -439,7 +561,7 @@ async function checkGameInto(client: Client, appId: number, dms: DmQueue): Promi
     return;
   }
   const { rows } = await getPool().query(
-    `SELECT g.discord_user_id, l.steam_id, g.name, g.achievements
+    `SELECT g.discord_user_id, l.steam_id, g.name, g.achievements, g.unverified
      FROM perfect_game g JOIN steam_link l USING (discord_user_id)
      WHERE g.app_id = $1 AND g.lost_at IS NULL`,
     [appId],
@@ -450,6 +572,13 @@ async function checkGameInto(client: Client, appId: number, dms: DmQueue): Promi
       continue;
     }
     try {
+      if (row.unverified) {
+        // Steam won't show this player's achievements, so everything new
+        // counts as locked. No request to Steam, so no pause either.
+        const added = current.filter((a) => !known.has(a.id)).length;
+        await sendAlert(client, appId, row, current.length - added, added, dms);
+        continue;
+      }
       await checkPlayer(client, appId, row, current, dms);
     } catch (err) {
       if (isRateLimit(err)) {
@@ -492,7 +621,19 @@ async function checkPlayer(
     return;
   }
 
-  const alert = await buildAlert(appId, row.name, row.steam_id, unlocked.length, locked.length);
+  await sendAlert(client, appId, row, unlocked.length, locked.length, dms);
+}
+
+// Posts the alert in the player's servers, or queues it for their DMs.
+async function sendAlert(
+  client: Client,
+  appId: number,
+  row: PerfectRow,
+  unlocked: number,
+  added: number,
+  dms: DmQueue,
+): Promise<void> {
+  const alert = await buildAlert(appId, row.name, row.steam_id, unlocked, added);
   let posted = false;
   for (const target of await lostTargets(row.discord_user_id)) {
     const ping = {
@@ -503,12 +644,12 @@ async function checkPlayer(
     posted = (await postInServer(client, target, row.discord_user_id, ping)) || posted;
   }
   if (posted) {
-    await markLost(row.discord_user_id, appId, "channel", row.name, locked.length, unlocked.length);
+    await markLost(row.discord_user_id, appId, "channel", row.name, added, unlocked);
     return;
   }
   // Also when every channel failed: an alert should never just disappear.
   const queued = dms.get(row.discord_user_id) ?? [];
-  queued.push({ appId, game: row.name, added: locked.length, unlocked: unlocked.length, message: alert });
+  queued.push({ appId, game: row.name, added, unlocked, message: alert });
   dms.set(row.discord_user_id, queued);
 }
 

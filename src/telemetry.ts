@@ -145,6 +145,7 @@ async function saveSteamUse(): Promise<void> {
 export type EventKind =
   | "command"
   | "link"
+  | "add"
   | "unlink"
   | "scan"
   | "alert"
@@ -156,6 +157,7 @@ export type EventKind =
 export const EVENT_KINDS: EventKind[] = [
   "command",
   "link",
+  "add",
   "unlink",
   "scan",
   "alert",

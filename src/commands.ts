@@ -1,6 +1,7 @@
 import {
   ActionRowBuilder,
   ApplicationIntegrationType,
+  type AutocompleteInteraction,
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
@@ -20,7 +21,7 @@ import {
   TextInputStyle,
 } from "discord.js";
 import { buildPreview, type PreviewKind } from "./alert.js";
-import { claimLink, claimPreview, scansAreFull, startLinkCooldown } from "./limits.js";
+import { claimAdd, claimLink, claimPreview, scansAreFull, startLinkCooldown } from "./limits.js";
 import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import {
   buildChannelIntro,
@@ -34,17 +35,31 @@ import {
   SHARE_PREFIX,
   setServerChannel,
 } from "./servers.js";
-import { getOwnedGames, getProfile, resolveSteamId } from "./steam.js";
+import { getOwnedGames, getProfile, resolveSteamId, searchGames } from "./steam.js";
 import { recordEvent } from "./telemetry.js";
-import { getDmAlerts, listGames, removeLink, scanLibrary, STOP_DM_BUTTON, setDmAlerts, setLink } from "./tracker.js";
+import {
+  type AddResult,
+  addGame,
+  getDmAlerts,
+  getLink,
+  listGames,
+  removeLink,
+  scanLibrary,
+  STOP_DM_BUTTON,
+  setDmAlerts,
+  setGamesPrivate,
+  setLink,
+} from "./tracker.js";
 
 const LINK_BUTTON = "link";
 const DM_ON_BUTTON = "dm-alerts:on";
 const LINK_MODAL = "linkmodal";
 const LINK_INPUT = "steam";
 const PERFECT_COLOR = 0x66c0f4;
-const PRIVATE_HELP =
-  "Steam isn't sharing that profile's games. In [privacy settings](https://steamcommunity.com/my/edit/settings), set **My profile** and **Game details** to **Public**, then run `/link` again.";
+const PRIVACY_SETTINGS = "https://steamcommunity.com/my/edit/settings";
+const PRIVATE_LINKED = `Your **Game details** are private, so I can't look for your 100% games. Add them one at a time with \`/add\`: I'll take your word for it and tell you when one adds achievements. Or set Game details to **Public** in [privacy settings](${PRIVACY_SETTINGS}) and I'll find them myself in the next few hours.`;
+// Discord shows at most this many suggestions.
+const MAX_CHOICES = 25;
 
 const PERSONAL_COMMANDS = [
   new SlashCommandBuilder()
@@ -52,6 +67,16 @@ const PERSONAL_COMMANDS = [
     .setDescription("Link your Steam profile and watch every game you have at 100%")
     .addStringOption((option) =>
       option.setName("steam").setDescription("Profile link, custom URL name or SteamID64").setRequired(true),
+    ),
+  new SlashCommandBuilder()
+    .setName("add")
+    .setDescription("Add a 100% game I missed")
+    .addStringOption((option) =>
+      option
+        .setName("game")
+        .setDescription("Its name, store link or app id")
+        .setRequired(true)
+        .setAutocomplete(true),
     ),
   new SlashCommandBuilder().setName("perfect").setDescription("List your 100% games, and the ones that lost it"),
   new SlashCommandBuilder().setName("unlink").setDescription("Stop all alerts and delete your data from the bot"),
@@ -114,9 +139,10 @@ export function buildHelpMessage() {
       [
         "I tell you when a Steam game you have at 100% adds new achievements, so you know you've lost your 100%.",
         "",
-        "**1.** Run `/link` here or in any chat, with your Steam profile link. Your profile and its **Game details** need to be public.",
+        "**1.** Run `/link` here or in any chat, with your Steam profile link. With your **Game details** public, I find your 100% games myself.",
         "**2.** Choose where alerts go: press **DM me alerts** after linking (change it any time with `/alerts`), or use `/share` in a server that has me.",
         "**3.** See your 100% games, and any that lost it, with `/perfect`.",
+        "**4.** Missing one? Add it with `/add`. With Game details private, that's how all your games get in: I take your word for it.",
         "",
         "`/unlink` deletes everything I have about you.",
       ].join("\n"),
@@ -126,7 +152,7 @@ export function buildHelpMessage() {
     new ButtonBuilder()
       .setLabel("Steam privacy settings")
       .setStyle(ButtonStyle.Link)
-      .setURL("https://steamcommunity.com/my/edit/settings"),
+      .setURL(PRIVACY_SETTINGS),
   );
   return { embeds: [embed], components: [row] };
 }
@@ -225,18 +251,20 @@ async function handleLink(
     );
     return;
   }
-  if (!(await getOwnedGames(profile.steamId))) {
-    await interaction.editReply(PRIVATE_HELP);
-    return;
-  }
+  const gamesPublic = Boolean(await getOwnedGames(profile.steamId));
   startLinkCooldown(interaction.user.id);
   await setLink(interaction.user.id, profile);
+  await setGamesPrivate(interaction.user.id, !gamesPublic);
   recordEvent("link", { user: interaction.user.id, guild: interaction.guildId, detail: { steamId: profile.steamId, name: profile.name } });
   const dmOn = (await getDmAlerts(interaction.user.id)) === true;
   const dmLine = dmOn
     ? "\n\n🔔 Alerts come to your DMs. Change that with `/alerts`."
     : "\n\nWhere should alerts go? Press the button to get them in your DMs, or use `/share` in a server that has me.";
   const components = dmOn ? [] : [dmOnRow()];
+  if (!gamesPublic) {
+    await interaction.editReply({ content: `🔗 Linked to **${profile.name}**. ${PRIVATE_LINKED}${dmLine}`, components });
+    return;
+  }
   await interaction.editReply({
     content: `🔗 Linked to **${profile.name}**. Looking for your 100% games, this can take a few minutes…${dmLine}`,
     components,
@@ -262,6 +290,68 @@ async function handleLink(
     content: `🔗 Linked to **${profile.name}**. ${status}${shareHint}${dmNow ? "\n\n🔔 Alerts come to your DMs. Change that with `/alerts`." : dmLine}`,
     components: dmNow ? [] : components,
   });
+}
+
+// What the person typed or picked: an app id (what a suggestion sends), a
+// store link, or a name, which goes to the store's best match.
+async function toAppId(input: string): Promise<number | undefined> {
+  const text = input.trim();
+  const id = /store\.steampowered\.com\/app\/(\d+)/i.exec(text)?.[1] ?? /^\d{1,10}$/.exec(text)?.[0];
+  if (id) {
+    return Number(id);
+  }
+  return text.length >= 2 ? (await searchGames(text))[0]?.appId : undefined;
+}
+
+function formatAddResult(result: AddResult): string {
+  switch (result.kind) {
+    case "added":
+      return result.unverified
+        ? `🏆 Added **${result.name}**. Steam isn't showing me your achievements, so I'll count it as 100% and tell you when it adds achievements.`
+        : `🏆 Added **${result.name}**: Steam shows all ${result.achievements} achievements unlocked. I'll tell you if it adds more.`;
+    case "incomplete":
+      return `You don't have 100% on **${result.name}** right now (${result.unlocked} of ${result.total} achievements), so it can't be added.`;
+    case "not-played":
+      return `Steam has no achievements of yours in **${result.name}**, so it can't be added.`;
+    case "no-achievements":
+      return `**${result.name}** has no Steam achievements, so there's nothing to watch.`;
+    case "already":
+      return `**${result.name}** is already one of your 100% games. See them with \`/perfect\`.`;
+    case "full":
+      return "You're already watching as many games as I can track for one person.";
+    case "unknown":
+      return "I can't find that game on Steam. Pick one from the list, or paste its store link.";
+  }
+}
+
+async function handleAdd(interaction: ChatInputCommandInteraction): Promise<void> {
+  const link = await getLink(interaction.user.id);
+  if (!link) {
+    await interaction.editReply("Link your Steam profile first with `/link`.");
+    return;
+  }
+  const wait = claimAdd(interaction.user.id);
+  if (wait > 0) {
+    await interaction.editReply(`You just did that. Try again in ${wait} seconds.`);
+    return;
+  }
+  const appId = await toAppId(interaction.options.getString("game", true));
+  const result = appId ? await addGame(link, appId, interaction.client) : { kind: "unknown" as const };
+  await interaction.editReply(formatAddResult(result));
+}
+
+// Suggestions for /add's game option. Never throws: no suggestions is fine.
+async function handleAutocomplete(interaction: AutocompleteInteraction): Promise<void> {
+  const term = interaction.options.getFocused().trim();
+  try {
+    const games = term.length >= 2 ? await searchGames(term) : [];
+    await interaction.respond(
+      games.slice(0, MAX_CHOICES).map((g) => ({ name: g.name.slice(0, 100), value: String(g.appId) })),
+    );
+  } catch (err) {
+    console.warn(`[commands] autocomplete: ${err instanceof Error ? err.message : err}`);
+    await interaction.respond([]).catch(() => {});
+  }
 }
 
 async function handleChannel(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -330,6 +420,8 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
   switch (interaction.commandName) {
     case "link":
       return handleLink(interaction, interaction.options.getString("steam", true));
+    case "add":
+      return handleAdd(interaction);
     case "perfect":
       await interaction.editReply(await renderPerfect(interaction.user.id));
       return;
@@ -396,6 +488,12 @@ export function registerCommands(client: Client): void {
   });
 
   client.on(Events.InteractionCreate, async (interaction) => {
+    if (interaction.isAutocomplete()) {
+      if (interaction.commandName === "add") {
+        await handleAutocomplete(interaction);
+      }
+      return;
+    }
     const isPage = interaction.isButton() && interaction.customId.startsWith(`${PERFECT_PREFIX}:`);
     const isShare =
       interaction.isButton() && interaction.guildId !== null && interaction.customId.startsWith(`${SHARE_PREFIX}:`);

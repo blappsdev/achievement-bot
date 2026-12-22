@@ -12,6 +12,7 @@ After adding it, type `/link` in any chat: commands work in DMs, group chats and
 ## Commands
 
 - `/link steam:` takes a profile link, a custom URL name or a SteamID64. It finds every game you have at 100% and starts watching them. Running it again with another profile replaces the first one. The reply has a **DM me when a 100% game adds achievements** button: alerts only come by DM if you press it.
+- `/add game:` adds a 100% game the bot missed. It suggests games from the Steam store as you type, and also takes a store link or app id (for delisted games). If Steam shows your achievements, the game is only added once it confirms you have them all. If it doesn't (your **Game details** are private, or the game is hidden in your library), the bot takes your word for it and alerts you when the game adds achievements. `/perfect` marks those games "added by you". Works once every 5 seconds.
 - `/alerts` turns DM alerts on or off. Every alert DM also has a **Stop DM alerts** button.
 - `/help` explains how to set it up.
 - `/perfect` shows your 100% games with their cover art and playtime, five to a page. Tabs sort them by name, achievement count or playtime, or show the ones that lost their 100%.
@@ -22,26 +23,27 @@ After adding it, type `/link` in any chat: commands work in DMs, group chats and
 - `/channel set` and `/channel off` pick the channel for those posts, or stop them. They need the Manage Server permission.
 - `/preview` shows a sample of either message: a lost 100% or a new one. It's posted in the server's channel if you turned that message on there with `/share`, and sent as a DM otherwise. Each works once a minute.
 
-Your Steam profile and its **Game details** have to be public. Steam data is public once they are, so the bot doesn't check that a linked profile is yours.
+Your Steam profile has to be public. With **Game details** public too, the bot finds your 100% games itself. With them private, `/link` still works, but only the games you add with `/add` are watched. Steam data is public, so the bot doesn't check that a linked profile is yours.
 
 ## How it works
 
 - **Finding 100% games**: on `/link`, and every 6 hours after that, the bot reads your library and records the games you've completed. This never sends a lost alert, so games that lost their 100% before you linked aren't reported.
 - **Games borrowed through Steam Families**: Steam never lists them in your library, only among the games you played in the last two weeks, so every 6-hour scan also looks there. Borrowed games you finished before linking won't come up there again, so the first scan also looks through your friends' public libraries once (a family can only invite friends). That catches them if your friend list is public and the family member who owns the game has public **Game details**.
-- **Spotting new achievements**: every hour it fetches the achievement list of each watched game, once per game however many people have it. If the list has something you didn't have unlocked, it checks your own progress. You only get an alert if a new achievement is really locked for you.
+- **Spotting new achievements**: every hour it fetches the achievement list of each watched game, once per game however many people have it. If the list has something you didn't have unlocked, it checks your own progress. You only get an alert if a new achievement is really locked for you. For a game added on your word, Steam won't show your progress, so any achievement added since counts as locked.
 - **First scan**: the `/link` reply shows when the bot has looked through your whole library, and `/perfect` says so until it has. If a restart cuts the scan off, it starts again right away.
 - **One alert per loss**: after the alert, the game shows as lost and isn't checked again until you get back to 100%, which the next 6-hour scan picks up. With DM alerts off and nothing shared in a server, lost games just show up in `/perfect`.
 - **DMs**: the bot only DMs people who pressed the button, and only about their own games: no welcome message, no announcements. Games that change in the same hourly check come as one DM, and DMs to different people are spaced out. This follows Discord's Developer Policy, which needs explicit permission to message someone.
 - **Posting in servers**: `/share` and `/channel` only work where the bot itself is in the server, because it posts there. If it can't post a lost 100% (the channel is gone, or you left the server), you get a DM instead if you turned those on.
 - **Celebrating**: if you share your new 100% games, the bot checks what you played recently every 30 minutes, so posts don't wait for the 6-hour scan. Games you finished before turning it on are never posted, and one scan posts at most five.
 - **Retired achievements** that can no longer be earned don't count against your 100%.
-- If Steam or Discord fails, or your profile goes private, nothing changes and the next check tries again.
+- **Game details going private or public**: each 6-hour scan notes which it is. Once they're private, only games added with `/add` come in; once public again, the scans find the rest.
+- If Steam or Discord fails, nothing changes and the next check tries again.
 
 `GetTopAchievementsForGames`, `GetGameAchievements` and `GetItems` (game artwork) aren't in Valve's documentation. If the first stops working, the scan falls back to checking played games one at a time. The hourly check has no fallback for the second. Without the third, messages just have no game art.
 
 ## Limits
 
-Everyone shares one Steam API key (100,000 requests a day), so the bot limits what one person can use: `/link` works once every 5 minutes, two libraries are scanned at a time, and it looks at up to 10,000 games and watches up to 2,000 per person, most played first.
+Everyone shares one Steam API key (100,000 requests a day), so the bot limits what one person can use: `/link` works once every 5 minutes and `/add` once every 5 seconds, two libraries are scanned at a time, and it looks at up to 10,000 games and watches up to 2,000 per person, most played first.
 
 ## Setup
 
@@ -93,6 +95,6 @@ src/
   commands.ts  slash commands, /help, and the DM alert buttons
   perfect.ts   the /perfect pages
   format.ts    number and playtime formatting
-  limits.ts    /link cooldown and the scan queue
+  limits.ts    /link and /add cooldowns, and the scan queue
   webhook.ts   receives Discord's "app added" events and counts them
 ```
