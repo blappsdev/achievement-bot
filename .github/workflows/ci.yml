@@ -1,0 +1,37 @@
+name: CI
+
+# The main ruleset requires the "CI gate" check, so keep the job's name.
+# PRs only: merges are squash-only, and the push to main that follows builds
+# and publishes the image (docker-publish.yml).
+on:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: CI gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # The same build the image runs, so a PR that would break the deploy
+      # fails here instead of after merge.
+      - name: Docker build
+        run: docker build --tag achievement-bot:ci .
