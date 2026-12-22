@@ -14,8 +14,20 @@ function progressBar(unlocked: number, total: number): string {
   return "▰".repeat(filled) + "▱".repeat(12 - filled);
 }
 
+// For a game added on the player's word, the bot can't see when they've
+// caught up, so they have to /add it again.
+export const READD_HINT = "I can't see your achievements, so run `/add` again once you've unlocked them.";
+
 // `added` is how many new achievements the player doesn't have yet.
-export async function buildAlert(appId: number, gameName: string, steamId: string, unlocked: number, added: number) {
+// `unverified`: added with /add without Steam confirming it.
+export async function buildAlert(
+  appId: number,
+  gameName: string,
+  steamId: string,
+  unlocked: number,
+  added: number,
+  unverified = false,
+) {
   const total = unlocked + added;
   const banner = (await getArtwork([appId])).get(appId)?.banner;
   const embed = new EmbedBuilder()
@@ -24,7 +36,7 @@ export async function buildAlert(appId: number, gameName: string, steamId: strin
     .setTitle(gameName.slice(0, 256))
     .setURL(`https://store.steampowered.com/app/${appId}`)
     .setDescription(
-      `**${added} new achievement${added === 1 ? "" : "s"}** just got added, so you're not at 100% anymore.`,
+      `**${added} new achievement${added === 1 ? "" : "s"}** just got added, so you're not at 100% anymore.${unverified ? `\n\n${READD_HINT}` : ""}`,
     )
     .addFields({
       name: "Your progress",

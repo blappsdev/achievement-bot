@@ -633,7 +633,7 @@ async function sendAlert(
   added: number,
   dms: DmQueue,
 ): Promise<void> {
-  const alert = await buildAlert(appId, row.name, row.steam_id, unlocked, added);
+  const alert = await buildAlert(appId, row.name, row.steam_id, unlocked, added, row.unverified);
   let posted = false;
   for (const target of await lostTargets(row.discord_user_id)) {
     const ping = {

@@ -111,7 +111,7 @@ export async function renderPerfect(discordUserId: string, customId = "") {
       .setURL(`https://steamcommunity.com/profiles/${link.steamId}/stats/${g.appId}/achievements`)
       .setDescription(
         g.lostAt
-          ? `💔 Lost 100% <t:${Math.floor(g.lostAt.getTime() / 1000)}:R>${playtime}`
+          ? `💔 Lost 100% <t:${Math.floor(g.lostAt.getTime() / 1000)}:R>${playtime}${g.unverified ? "\n✋ Run `/add` again once you have the new ones." : ""}`
           : `🏆 **${fmt(g.total)}** achievement${g.total === 1 ? "" : "s"}${playtime}${g.unverified ? "  ·  ✋ added by you" : ""}`,
       );
     const art = artwork.get(g.appId);

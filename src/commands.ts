@@ -307,7 +307,7 @@ function formatAddResult(result: AddResult): string {
   switch (result.kind) {
     case "added":
       return result.unverified
-        ? `🏆 Added **${result.name}**. Steam isn't showing me your achievements, so I'll count it as 100% and tell you when it adds achievements.`
+        ? `🏆 Added **${result.name}**. Steam isn't showing me your achievements, so I'll count it as 100% and tell you when it adds achievements. I won't see you unlock the new ones, so after that, run \`/add\` again once you have them.`
         : `🏆 Added **${result.name}**: Steam shows all ${result.achievements} achievements unlocked. I'll tell you if it adds more.`;
     case "incomplete":
       return `You don't have 100% on **${result.name}** right now (${result.unlocked} of ${result.total} achievements), so it can't be added.`;
