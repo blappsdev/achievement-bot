@@ -144,6 +144,23 @@ export async function getOwnedGames(steamId: string): Promise<OwnedGame[] | unde
   return (response.games ?? []).map(toOwnedGame);
 }
 
+// SteamID64s of the player's friends. Empty when the friend list is private:
+// Steam answers 401 then.
+export async function getFriends(steamId: string): Promise<string[]> {
+  try {
+    const { friendslist } = await request<{ friendslist?: { friends?: { steamid: string }[] } }>(
+      "ISteamUser/GetFriendList/v1",
+      { steamid: steamId, relationship: "friend" },
+    );
+    return (friendslist?.friends ?? []).map((f) => f.steamid);
+  } catch (err) {
+    if (err instanceof SteamError && (err.status === 401 || err.status === 403)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
 // Games played in the last two weeks. Much cheaper than the whole library, and
 // a game has to be played to be finished. Undefined when the profile is private.
 export async function getRecentGames(steamId: string): Promise<OwnedGame[] | undefined> {
