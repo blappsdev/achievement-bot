@@ -7,11 +7,13 @@ import {
   findCompleteCandidates,
   type GameAchievement,
   getGameAchievements,
+  getFriends,
   getOwnedGames,
   getPlayerAchievements,
   getRecentGames,
   isHidden,
   isRateLimit,
+  type OwnedGame,
   pace,
   type SteamProfile,
 } from "./steam.js";
@@ -94,6 +96,10 @@ export async function ensureTables(): Promise<void> {
       PRIMARY KEY (discord_user_id, app_id)
     );
     CREATE INDEX IF NOT EXISTS perfect_game_app ON perfect_game (app_id) WHERE lost_at IS NULL;
+    -- When friends' libraries were searched for games borrowed through Steam
+    -- Families. That costs many calls, so it's done once per account; after
+    -- it, borrowed games are caught in recently played while they're played.
+    ALTER TABLE steam_link ADD COLUMN IF NOT EXISTS borrowed_at timestamptz;
   `);
   // First scans the last shutdown cut off. Due right away, not in six hours.
   await getPool().query("UPDATE steam_link SET scanned_at = NULL WHERE NOT fully_scanned");
@@ -144,6 +150,62 @@ export async function removeLink(discordUserId: string): Promise<boolean> {
   const result = await getPool().query("DELETE FROM steam_link WHERE discord_user_id = $1", [discordUserId]);
   await forgetUser(discordUserId);
   return (result.rowCount ?? 0) > 0;
+}
+
+// Borrowed games are looked for in at most this many friends' libraries (most
+// people have far fewer friends).
+const MAX_FRIENDS = 250;
+
+// Games the player might be borrowing through Steam Families. Steam keeps a
+// family's libraries to itself, but a family can only invite friends, so the
+// lender's games are among the friends' public libraries. Playtime is the
+// owner's, not the player's, so it's left at 0. A private or failing friend
+// is skipped, never fatal to the scan.
+async function getBorrowableGames(steamId: string, own: OwnedGame[]): Promise<OwnedGame[]> {
+  const seen = new Set(own.map((g) => g.appId));
+  const borrowable: OwnedGame[] = [];
+  for (const friend of (await getFriends(steamId)).slice(0, MAX_FRIENDS)) {
+    try {
+      for (const game of (await getOwnedGames(friend)) ?? []) {
+        if (!seen.has(game.appId)) {
+          seen.add(game.appId);
+          borrowable.push({ ...game, minutes: 0 });
+        }
+      }
+    } catch (err) {
+      if (isRateLimit(err)) {
+        throw err;
+      }
+      console.warn(`[scan] friend library ${friend}: ${err instanceof Error ? err.message : err}`);
+    }
+    await pace();
+  }
+  return borrowable;
+}
+
+// The owned games plus recently played ones that aren't owned: borrowed games
+// show up there. Recently played failing never fails the scan.
+async function withRecentGames(steamId: string, own: OwnedGame[]): Promise<OwnedGame[]> {
+  const owned = new Set(own.map((g) => g.appId));
+  try {
+    const recent = (await getRecentGames(steamId)) ?? [];
+    return [...own, ...recent.filter((g) => !owned.has(g.appId))];
+  } catch (err) {
+    if (isRateLimit(err)) {
+      throw err;
+    }
+    console.warn(`[scan] recently played ${steamId}: ${err instanceof Error ? err.message : err}`);
+    return [...own];
+  }
+}
+
+// Whether friends' libraries still have to be searched for this account.
+async function friendsUnsearched(link: SteamLink): Promise<boolean> {
+  const { rows } = await getPool().query(
+    "SELECT 1 FROM steam_link WHERE discord_user_id = $1 AND steam_id = $2 AND borrowed_at IS NULL",
+    [link.discordUserId, link.steamId],
+  );
+  return rows.length > 0;
 }
 
 // Games that lost their 100% first, then alphabetical.
@@ -208,9 +270,21 @@ export async function scanLibrary(link: SteamLink, client?: Client, recentOnly =
 
 async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedGame[]): Promise<boolean> {
   const pool = getPool();
-  const games = await (recentOnly ? getRecentGames : getOwnedGames)(link.steamId);
-  if (!games) {
+  const own = await (recentOnly ? getRecentGames : getOwnedGames)(link.steamId);
+  if (!own) {
     return false;
+  }
+  // Steam lists borrowed games (Steam Families) only among those played in the
+  // last two weeks, so every full scan adds those, with the player's own
+  // playtime. Full scans run every few hours, well inside that window.
+  const games = recentOnly ? own : await withRecentGames(link.steamId, own);
+  // Borrowed games finished before linking won't be played again, so the first
+  // full scan also looks through friends' libraries, once. They sort last at 0
+  // minutes. If Steam ever closes the bulk check, its fallback only looks at
+  // played games, so those are skipped until it's back.
+  const withBorrowed = !recentOnly && (await friendsUnsearched(link));
+  if (withBorrowed) {
+    games.push(...(await getBorrowableGames(link.steamId, games)));
   }
   const { rows } = await pool.query("SELECT app_id, lost_at FROM perfect_game WHERE discord_user_id = $1", [
     link.discordUserId,
@@ -260,6 +334,12 @@ async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedG
       }
     }
     await pace();
+  }
+  if (withBorrowed) {
+    await pool.query("UPDATE steam_link SET borrowed_at = now() WHERE discord_user_id = $1 AND steam_id = $2", [
+      link.discordUserId,
+      link.steamId,
+    ]);
   }
   return true;
 }
