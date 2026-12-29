@@ -2,6 +2,7 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client, DiscordAPIEr
 import { buildAlert, buildCelebration, type FinishedGame } from "./alert.js";
 import { getPool } from "./db.js";
 import { withScanSlot } from "./limits.js";
+import { withNews } from "./news.js";
 import { lostTargets, perfectTargets, postInServer } from "./servers.js";
 import {
   findCompleteCandidates,
@@ -109,6 +110,12 @@ export async function ensureTables(): Promise<void> {
     -- Taken on the player's word (see TrackedGame.unverified). achievements
     -- is then the game's whole list when it was added.
     ALTER TABLE perfect_game ADD COLUMN IF NOT EXISTS unverified boolean NOT NULL DEFAULT false;
+    -- Taken out with /remove. Remembered so the scans don't add them back.
+    CREATE TABLE IF NOT EXISTS removed_game (
+      discord_user_id text NOT NULL REFERENCES steam_link ON DELETE CASCADE,
+      app_id integer NOT NULL,
+      PRIMARY KEY (discord_user_id, app_id)
+    );
   `);
   // First scans the last shutdown cut off. Due right away, not in six hours.
   await getPool().query("UPDATE steam_link SET scanned_at = NULL WHERE NOT fully_scanned");
@@ -319,10 +326,12 @@ async function runScan(link: SteamLink, recentOnly: boolean, finished: FinishedG
   ]);
   const tracked = new Set(rows.filter((r) => !r.lost_at).map((r) => r.app_id as number));
   const lost = new Set(rows.filter((r) => r.lost_at).map((r) => r.app_id as number));
+  const removed = await pool.query("SELECT app_id FROM removed_game WHERE discord_user_id = $1", [link.discordUserId]);
+  const unwanted = new Set(removed.rows.map((r) => r.app_id as number));
   const candidates = await findCompleteCandidates(
     link.steamId,
     games
-      .filter((g) => !tracked.has(g.appId) && !isKnownHidden(link.steamId, g.appId))
+      .filter((g) => !tracked.has(g.appId) && !unwanted.has(g.appId) && !isKnownHidden(link.steamId, g.appId))
       .sort((a, b) => b.minutes - a.minutes)
       .slice(0, MAX_LIBRARY),
   );
@@ -427,6 +436,7 @@ export async function addGame(link: SteamLink, appId: number, client: Client): P
       return { kind: "not-played", name };
     }
     const saved = await saveGame(link, { appId, name }, current.map((a) => a.id), true);
+    await forgetRemoval(link.discordUserId, appId);
     recordEvent("add", { user: link.discordUserId, detail: { appId, game: name, unverified: true } });
     return saved ? { kind: "added", name, achievements: current.length, unverified: true } : { kind: "already", name };
   }
@@ -441,17 +451,47 @@ export async function addGame(link: SteamLink, appId: number, client: Client): P
     return { kind: "already", name };
   }
   recordEvent("add", { user: link.discordUserId, detail: { appId, game: name, unverified: false } });
-  await celebrate(client, link, [
-    {
-      appId,
-      name,
-      minutes: 0,
-      achievements: unlocked.length,
-      finishedAt: new Date(Math.max(...progress.values()) * 1000),
-      regained,
-    },
-  ]);
+  // Putting back a removed game isn't news: it may have been posted already.
+  if (!(await forgetRemoval(link.discordUserId, appId))) {
+    await celebrate(client, link, [
+      {
+        appId,
+        name,
+        minutes: 0,
+        achievements: unlocked.length,
+        finishedAt: new Date(Math.max(...progress.values()) * 1000),
+        regained,
+      },
+    ]);
+  }
   return { kind: "added", name, achievements: unlocked.length, unverified: false };
+}
+
+// /remove: stops watching one game, lost or not, until it's added again.
+// Returns its name, or undefined if it wasn't on their list.
+export async function removeGame(discordUserId: string, appId: number): Promise<string | undefined> {
+  const { rows } = await getPool().query(
+    `WITH gone AS (
+       DELETE FROM perfect_game WHERE discord_user_id = $1 AND app_id = $2 RETURNING discord_user_id, app_id, name
+     ), remembered AS (
+       INSERT INTO removed_game (discord_user_id, app_id) SELECT discord_user_id, app_id FROM gone ON CONFLICT DO NOTHING
+     )
+     SELECT name FROM gone`,
+    [discordUserId, appId],
+  );
+  if (rows[0]) {
+    recordEvent("remove", { user: discordUserId, detail: { appId, game: rows[0].name } });
+  }
+  return rows[0]?.name;
+}
+
+// Returns whether the game had been removed.
+async function forgetRemoval(discordUserId: string, appId: number): Promise<boolean> {
+  const result = await getPool().query("DELETE FROM removed_game WHERE discord_user_id = $1 AND app_id = $2", [
+    discordUserId,
+    appId,
+  ]);
+  return (result.rowCount ?? 0) > 0;
 }
 
 // Whether Steam hiding this game's achievements is the player's doing: all
@@ -474,7 +514,7 @@ async function celebrate(client: Client, link: SteamLink, finished: FinishedGame
         continue;
       }
       const count = (await listGames(link.discordUserId)).filter((g) => !g.lostAt).length;
-      const message = await buildCelebration(link.discordUserId, link.steamId, game, count);
+      const message = withNews(await buildCelebration(link.discordUserId, link.steamId, game, count));
       for (const target of targets) {
         if (await postInServer(client, target, link.discordUserId, message, "🎉")) {
           recordEvent("celebrate", {
@@ -637,7 +677,7 @@ async function sendAlert(
   let posted = false;
   for (const target of await lostTargets(row.discord_user_id)) {
     const ping = {
-      ...alert,
+      ...withNews(alert),
       content: `<@${row.discord_user_id}>`,
       allowedMentions: { users: [row.discord_user_id] },
     };
@@ -696,7 +736,7 @@ async function sendDmAlerts(client: Client, dms: DmQueue): Promise<void> {
       let delivered = "dm";
       try {
         const user = await client.users.fetch(discordUserId);
-        await user.send(message);
+        await user.send(withNews(message));
       } catch (err) {
         if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
           // Discord trouble: nothing is marked, so the next check tries again.

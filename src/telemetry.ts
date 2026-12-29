@@ -146,6 +146,7 @@ export type EventKind =
   | "command"
   | "link"
   | "add"
+  | "remove"
   | "unlink"
   | "scan"
   | "alert"
@@ -158,6 +159,7 @@ export const EVENT_KINDS: EventKind[] = [
   "command",
   "link",
   "add",
+  "remove",
   "unlink",
   "scan",
   "alert",

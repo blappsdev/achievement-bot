@@ -1,9 +1,11 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
 import { fmt, formatPlaytime } from "./format.js";
+import { linkFirst } from "./link.js";
 import { getArtwork, getOwnedGames } from "./steam.js";
 import { getLink, listGames, type TrackedGame } from "./tracker.js";
 
 export const PERFECT_PREFIX = "perfect";
+export const ADD_BUTTON = "add-game";
 const PER_PAGE = 5;
 const PERFECT_COLOR = 0x66c0f4;
 const GOLD = 0xf5c542;
@@ -64,7 +66,7 @@ async function getPlaytimes(steamId: string): Promise<Map<number, number>> {
 export async function renderPerfect(discordUserId: string, customId = "") {
   const link = await getLink(discordUserId);
   if (!link) {
-    return { content: "Link your Steam profile first with `/link`.", embeds: [], components: [] };
+    return linkFirst();
   }
   const [, viewId, pageId] = customId.split(":");
   const { view, empty } = VIEWS.find((v) => v.view === viewId) ?? VIEWS[0];
@@ -137,7 +139,7 @@ export async function renderPerfect(discordUserId: string, customId = "") {
     go("last", "⏭️", pageCount - 1, page >= pageCount - 1),
   );
   const tabs = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    VIEWS.map((v) =>
+    ...VIEWS.map((v) =>
       new ButtonBuilder()
         .setCustomId(`${PERFECT_PREFIX}:${v.view}:0:tab`)
         .setLabel(v.view === "lost" ? `Lost (${fmt(all.length - perfect.length)})` : v.label)
@@ -145,6 +147,7 @@ export async function renderPerfect(discordUserId: string, customId = "") {
         .setStyle(v.view === view ? ButtonStyle.Success : ButtonStyle.Secondary)
         .setDisabled(v.view === view),
     ),
+    new ButtonBuilder().setCustomId(ADD_BUTTON).setLabel("Add a game").setEmoji("➕").setStyle(ButtonStyle.Primary),
   );
   return { content: "", embeds: [summary, ...cards], components: pageCount > 1 ? [nav, tabs] : [tabs] };
 }
