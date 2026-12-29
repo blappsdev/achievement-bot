@@ -16,6 +16,7 @@ After adding it, type `/link` in any chat: commands work in DMs, group chats and
 - `/remove game:` takes one game off your list, suggesting from the games on it, and stops watching it. The scans don't add it back; `/add` does.
 - `/alerts` turns DM alerts on or off. Every alert DM also has a **Stop DM alerts** button.
 - `/help` explains how to set it up.
+- `/support` links to Ko-fi, for anyone who wants to leave a tip. `/help` has a button for it too. It's never on alerts or posts.
 - `/perfect` shows your 100% games with their cover art and playtime, five to a page. Tabs sort them by name, achievement count or playtime, or show the ones that lost their 100%. **Add a game** does the same as `/add`, but asks which game you mean instead of suggesting as you type.
 - `/unlink` stops the alerts and deletes your data.
 - `/share` chooses what the bot posts about you in the server you're in. Both options are off until you turn them on:
@@ -94,7 +95,7 @@ src/
   tracker.ts   tables, library scan, hourly check
   alert.ts     the "100% lost" and "100% complete" messages
   servers.ts   server channel, /share choices, posting in servers
-  commands.ts  slash commands, /help, and the DM alert buttons
+  commands.ts  slash commands, /help, /support, and the DM alert buttons
   perfect.ts   the /perfect pages
   link.ts      the Link Steam button, and the reply for people who haven't linked
   news.ts      the line about a new feature on posts and alert DMs

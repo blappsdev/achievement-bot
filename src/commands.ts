@@ -63,6 +63,7 @@ const ADD_INPUT = "game";
 const PICK_ADD = "pick:add";
 const PICK_REMOVE = "pick:remove";
 const PERFECT_COLOR = 0x66c0f4;
+const KOFI_URL = "https://ko-fi.com/blapps";
 const PRIVACY_SETTINGS = "https://steamcommunity.com/my/edit/settings";
 const PRIVATE_LINKED = `Your **Game details** are private, so I can't look for your 100% games. Add them one at a time with \`/add\`: I'll take your word for it and tell you when one adds achievements. Or set Game details to **Public** in [privacy settings](${PRIVACY_SETTINGS}) and I'll find them myself in the next few hours.`;
 // Discord shows at most this many suggestions.
@@ -100,6 +101,7 @@ const PERSONAL_COMMANDS = [
   new SlashCommandBuilder().setName("unlink").setDescription("Stop all alerts and delete your data from the bot"),
   new SlashCommandBuilder().setName("alerts").setDescription("Turn alerts in your DMs on or off"),
   new SlashCommandBuilder().setName("help").setDescription("How PanicPunch works and how to set it up"),
+  new SlashCommandBuilder().setName("support").setDescription("Support PanicPunch on Ko-fi"),
   new SlashCommandBuilder()
     .setName("preview")
     .setDescription("See a sample of what I send")
@@ -147,6 +149,10 @@ const SERVER_COMMANDS = [
 
 export const COMMANDS = [...PERSONAL_COMMANDS, ...SERVER_COMMANDS];
 
+function kofiButton(label: string) {
+  return new ButtonBuilder().setLabel(label).setEmoji("☕").setStyle(ButtonStyle.Link).setURL(KOFI_URL);
+}
+
 // Shown by /help, only to the person who asked. The bot never DMs anyone
 // who hasn't turned DM alerts on.
 export function buildHelpMessage() {
@@ -171,7 +177,20 @@ export function buildHelpMessage() {
       .setLabel("Steam privacy settings")
       .setStyle(ButtonStyle.Link)
       .setURL(PRIVACY_SETTINGS),
+    kofiButton("Support"),
   );
+  return { embeds: [embed], components: [row] };
+}
+
+// Shown by /support, only to the person who asked. Never put on alerts or posts.
+function buildSupportMessage() {
+  const embed = new EmbedBuilder()
+    .setColor(PERFECT_COLOR)
+    .setTitle("☕ Support PanicPunch")
+    .setDescription(
+      "I'm free to use, and made by one person for fun. If you like having me around, you can leave a tip on Ko-fi. It goes toward hosting, new features and more projects like this. You don't need an account.",
+    );
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(kofiButton("Tip on Ko-fi"));
   return { embeds: [embed], components: [row] };
 }
 
@@ -571,6 +590,9 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
       return;
     case "help":
       await interaction.editReply(buildHelpMessage());
+      return;
+    case "support":
+      await interaction.editReply(buildSupportMessage());
       return;
     case "channel":
       return handleChannel(interaction);
