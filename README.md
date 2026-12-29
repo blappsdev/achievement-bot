@@ -96,6 +96,7 @@ src/
   servers.ts   server channel, /share choices, posting in servers
   commands.ts  slash commands, /help, and the DM alert buttons
   perfect.ts   the /perfect pages
+  link.ts      the Link Steam button, and the reply for people who haven't linked
   news.ts      the line about a new feature on posts and alert DMs
   format.ts    number and playtime formatting
   limits.ts    /link and /add cooldowns, and the scan queue

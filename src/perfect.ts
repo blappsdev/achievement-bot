@@ -1,5 +1,6 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
 import { fmt, formatPlaytime } from "./format.js";
+import { linkFirst } from "./link.js";
 import { getArtwork, getOwnedGames } from "./steam.js";
 import { getLink, listGames, type TrackedGame } from "./tracker.js";
 
@@ -65,7 +66,7 @@ async function getPlaytimes(steamId: string): Promise<Map<number, number>> {
 export async function renderPerfect(discordUserId: string, customId = "") {
   const link = await getLink(discordUserId);
   if (!link) {
-    return { content: "Link your Steam profile first with `/link`.", embeds: [], components: [] };
+    return linkFirst();
   }
   const [, viewId, pageId] = customId.split(":");
   const { view, empty } = VIEWS.find((v) => v.view === viewId) ?? VIEWS[0];

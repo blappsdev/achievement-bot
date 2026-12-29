@@ -24,6 +24,7 @@ import {
 } from "discord.js";
 import { buildPreview, type PreviewKind } from "./alert.js";
 import { claimAdd, claimLink, claimPreview, scansAreFull, startLinkCooldown } from "./limits.js";
+import { LINK_BUTTON, linkButton, linkFirst } from "./link.js";
 import { ADD_BUTTON, PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import {
   buildChannelIntro,
@@ -54,7 +55,6 @@ import {
   setLink,
 } from "./tracker.js";
 
-const LINK_BUTTON = "link";
 const DM_ON_BUTTON = "dm-alerts:on";
 const LINK_MODAL = "linkmodal";
 const LINK_INPUT = "steam";
@@ -166,7 +166,7 @@ export function buildHelpMessage() {
       ].join("\n"),
     );
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(LINK_BUTTON).setLabel("Link Steam").setEmoji("🔗").setStyle(ButtonStyle.Primary),
+    linkButton(),
     new ButtonBuilder()
       .setLabel("Steam privacy settings")
       .setStyle(ButtonStyle.Link)
@@ -393,7 +393,7 @@ async function handleAdd(
 ): Promise<void> {
   const link = await getLink(interaction.user.id);
   if (!link) {
-    await interaction.editReply("Link your Steam profile first with `/link`.");
+    await interaction.editReply(linkFirst());
     return;
   }
   const wait = claimAdd(interaction.user.id);
@@ -426,7 +426,7 @@ function formatRemoved(name: string | undefined): string {
 async function handleRemove(interaction: ChatInputCommandInteraction): Promise<void> {
   const { id } = interaction.user;
   if (!(await getLink(id))) {
-    await interaction.editReply("Link your Steam profile first with `/link`.");
+    await interaction.editReply(linkFirst());
     return;
   }
   const input = interaction.options.getString("game", true);
@@ -450,9 +450,11 @@ async function handlePick(interaction: StringSelectMenuInteraction): Promise<voi
     content = formatRemoved(await removeGame(interaction.user.id, appId));
   } else {
     const link = await getLink(interaction.user.id);
-    content = link
-      ? formatAddResult(await addGame(link, appId, interaction.client))
-      : "Link your Steam profile first with `/link`.";
+    if (!link) {
+      await interaction.editReply(linkFirst());
+      return;
+    }
+    content = formatAddResult(await addGame(link, appId, interaction.client));
   }
   await interaction.editReply({ content, components: [] });
 }
