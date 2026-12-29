@@ -736,7 +736,7 @@ async function sendDmAlerts(client: Client, dms: DmQueue): Promise<void> {
       let delivered = "dm";
       try {
         const user = await client.users.fetch(discordUserId);
-        await user.send(message);
+        await user.send(withNews(message));
       } catch (err) {
         if (!(err instanceof DiscordAPIError) || !UNDELIVERABLE.includes(Number(err.code))) {
           // Discord trouble: nothing is marked, so the next check tries again.
