@@ -16,6 +16,8 @@ import {
   type ModalSubmitInteraction,
   PermissionFlagsBits,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
+  type StringSelectMenuInteraction,
   TextInputBuilder,
   type TextChannel,
   TextInputStyle,
@@ -43,6 +45,7 @@ import {
   getDmAlerts,
   getLink,
   listGames,
+  removeGame,
   removeLink,
   scanLibrary,
   STOP_DM_BUTTON,
@@ -57,6 +60,8 @@ const LINK_MODAL = "linkmodal";
 const LINK_INPUT = "steam";
 const ADD_MODAL = "addmodal";
 const ADD_INPUT = "game";
+const PICK_ADD = "pick:add";
+const PICK_REMOVE = "pick:remove";
 const PERFECT_COLOR = 0x66c0f4;
 const PRIVACY_SETTINGS = "https://steamcommunity.com/my/edit/settings";
 const PRIVATE_LINKED = `Your **Game details** are private, so I can't look for your 100% games. Add them one at a time with \`/add\`: I'll take your word for it and tell you when one adds achievements. Or set Game details to **Public** in [privacy settings](${PRIVACY_SETTINGS}) and I'll find them myself in the next few hours.`;
@@ -78,6 +83,17 @@ const PERSONAL_COMMANDS = [
         .setName("game")
         .setDescription("Its name, store link or app id")
         .setRequired(true)
+        .setAutocomplete(true),
+    ),
+  new SlashCommandBuilder()
+    .setName("remove")
+    .setDescription("Take one game off your list and stop watching it")
+    .addStringOption((option) =>
+      option
+        .setName("game")
+        .setDescription("Type its name and pick it from the list")
+        .setRequired(true)
+        .setMaxLength(200)
         .setAutocomplete(true),
     ),
   new SlashCommandBuilder().setName("perfect").setDescription("List your 100% games, and the ones that lost it"),
@@ -146,7 +162,7 @@ export function buildHelpMessage() {
         "**3.** See your 100% games, and any that lost it, with `/perfect`.",
         "**4.** Missing one? Add it with `/add`. With Game details private, that's how all your games get in: I take your word for it.",
         "",
-        "`/unlink` deletes everything I have about you.",
+        "Don't want one watched? Take it off with `/remove`. `/unlink` deletes everything I have about you.",
       ].join("\n"),
     );
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -294,15 +310,41 @@ async function handleLink(
   });
 }
 
-// What the person typed or picked: an app id (what a suggestion sends), a
-// store link, or a name, which goes to the store's best match.
-async function toAppId(input: string): Promise<number | undefined> {
+interface GameChoice {
+  appId: number;
+  name: string;
+}
+
+// An app id (what a suggestion sends) or a store link.
+function toAppId(input: string): number | undefined {
   const text = input.trim();
   const id = /store\.steampowered\.com\/app\/(\d+)/i.exec(text)?.[1] ?? /^\d{1,10}$/.exec(text)?.[0];
-  if (id) {
-    return Number(id);
-  }
-  return text.length >= 2 ? (await searchGames(text))[0]?.appId : undefined;
+  return id ? Number(id) : undefined;
+}
+
+// Ignores case, spaces and symbols, so "nier automata" is "NieR:Automata™".
+const plainName = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+
+// The one game with this exact name, if there is exactly one.
+function exactMatch(games: GameChoice[], input: string): GameChoice | undefined {
+  const name = plainName(input);
+  const same = name ? games.filter((g) => plainName(g.name) === name) : [];
+  return same.length === 1 ? same[0] : undefined;
+}
+
+// Asked instead of guessing when a typed name isn't exactly one game's.
+function whichOne(customId: string, games: GameChoice[]) {
+  return {
+    content: "I'm not sure which game you mean. Which one is it?",
+    components: [
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(customId)
+          .setPlaceholder("Pick a game")
+          .addOptions(games.slice(0, MAX_CHOICES).map((g) => ({ label: g.name.slice(0, 100), value: String(g.appId) }))),
+      ),
+    ],
+  };
 }
 
 function formatAddResult(result: AddResult): string {
@@ -327,7 +369,7 @@ function formatAddResult(result: AddResult): string {
 }
 
 // Opened by /perfect's button. Modals can't suggest games as you type, so a
-// name goes to the store's best match, like /add without picking one.
+// name that isn't exact is answered with whichOne().
 function buildAddModal(): ModalBuilder {
   return new ModalBuilder()
     .setCustomId(ADD_MODAL)
@@ -336,7 +378,7 @@ function buildAddModal(): ModalBuilder {
       new ActionRowBuilder<TextInputBuilder>().addComponents(
         new TextInputBuilder()
           .setCustomId(ADD_INPUT)
-          .setLabel("Full game name, store link or app id")
+          .setLabel("Game name, store link or app id")
           .setPlaceholder("Hacknet")
           .setStyle(TextInputStyle.Short)
           .setMaxLength(200)
@@ -359,16 +401,73 @@ async function handleAdd(
     await interaction.editReply(`You just did that. Try again in ${wait} seconds.`);
     return;
   }
-  const appId = await toAppId(input);
+  let appId = toAppId(input);
+  if (!appId) {
+    const games = input.trim().length >= 2 ? await searchGames(input) : [];
+    appId = exactMatch(games, input)?.appId;
+    if (!appId && games.length > 0) {
+      await interaction.editReply(whichOne(PICK_ADD, games));
+      return;
+    }
+  }
   const result = appId ? await addGame(link, appId, interaction.client) : { kind: "unknown" as const };
   await interaction.editReply(formatAddResult(result));
 }
 
-// Suggestions for /add's game option. Never throws: no suggestions is fine.
+const matching = (games: GameChoice[], input: string) =>
+  games.filter((g) => plainName(g.name).includes(plainName(input)));
+
+function formatRemoved(name: string | undefined): string {
+  return name
+    ? `🗑️ Removed **${name}**. I won't watch it or add it back by myself. Changed your mind? Use \`/add\`.`
+    : "That game isn't on your list. See your games with `/perfect`.";
+}
+
+async function handleRemove(interaction: ChatInputCommandInteraction): Promise<void> {
+  const { id } = interaction.user;
+  if (!(await getLink(id))) {
+    await interaction.editReply("Link your Steam profile first with `/link`.");
+    return;
+  }
+  const input = interaction.options.getString("game", true);
+  const games = await listGames(id);
+  // Not every number is an app id: some games are called one.
+  const typedId = toAppId(input);
+  const appId = games.some((g) => g.appId === typedId) ? typedId : exactMatch(games, input)?.appId;
+  const similar = appId || !plainName(input) ? [] : matching(games, input);
+  if (similar.length > 0) {
+    await interaction.editReply(whichOne(PICK_REMOVE, similar));
+    return;
+  }
+  await interaction.editReply(formatRemoved(appId ? await removeGame(id, appId) : undefined));
+}
+
+// The answer to whichOne(), which it replaces. No cooldown: asking had one.
+async function handlePick(interaction: StringSelectMenuInteraction): Promise<void> {
+  const appId = Number(interaction.values[0]);
+  let content;
+  if (interaction.customId === PICK_REMOVE) {
+    content = formatRemoved(await removeGame(interaction.user.id, appId));
+  } else {
+    const link = await getLink(interaction.user.id);
+    content = link
+      ? formatAddResult(await addGame(link, appId, interaction.client))
+      : "Link your Steam profile first with `/link`.";
+  }
+  await interaction.editReply({ content, components: [] });
+}
+
+// Suggestions from the store for /add, and from the person's own list for
+// /remove. Never throws: no suggestions is fine.
 async function handleAutocomplete(interaction: AutocompleteInteraction): Promise<void> {
   const term = interaction.options.getFocused().trim();
   try {
-    const games = term.length >= 2 ? await searchGames(term) : [];
+    const games =
+      interaction.commandName === "remove"
+        ? matching(await listGames(interaction.user.id), term)
+        : term.length >= 2
+          ? await searchGames(term)
+          : [];
     await interaction.respond(
       games.slice(0, MAX_CHOICES).map((g) => ({ name: g.name.slice(0, 100), value: String(g.appId) })),
     );
@@ -446,6 +545,8 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
       return handleLink(interaction, interaction.options.getString("steam", true));
     case "add":
       return handleAdd(interaction, interaction.options.getString("game", true));
+    case "remove":
+      return handleRemove(interaction);
     case "perfect":
       await interaction.editReply(await renderPerfect(interaction.user.id));
       return;
@@ -513,9 +614,7 @@ export function registerCommands(client: Client): void {
 
   client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isAutocomplete()) {
-      if (interaction.commandName === "add") {
-        await handleAutocomplete(interaction);
-      }
+      await handleAutocomplete(interaction);
       return;
     }
     const isPage = interaction.isButton() && interaction.customId.startsWith(`${PERFECT_PREFIX}:`);
@@ -525,6 +624,8 @@ export function registerCommands(client: Client): void {
     const isLinkModal = interaction.isModalSubmit() && interaction.customId === LINK_MODAL;
     const isAddButton = interaction.isButton() && interaction.customId === ADD_BUTTON;
     const isAddModal = interaction.isModalSubmit() && interaction.customId === ADD_MODAL;
+    const isPick =
+      interaction.isStringSelectMenu() && (interaction.customId === PICK_ADD || interaction.customId === PICK_REMOVE);
     const isDmButton =
       interaction.isButton() && (interaction.customId === DM_ON_BUTTON || interaction.customId === STOP_DM_BUTTON);
     if (
@@ -535,6 +636,7 @@ export function registerCommands(client: Client): void {
       !isLinkModal &&
       !isAddButton &&
       !isAddModal &&
+      !isPick &&
       !isDmButton
     ) {
       return;
@@ -553,6 +655,11 @@ export function registerCommands(client: Client): void {
       if (isLinkModal) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         await handleLink(interaction, interaction.fields.getTextInputValue(LINK_INPUT));
+        return;
+      }
+      if (isPick) {
+        await interaction.deferUpdate();
+        await handlePick(interaction);
         return;
       }
       if (isAddButton) {
