@@ -22,7 +22,7 @@ import {
 } from "discord.js";
 import { buildPreview, type PreviewKind } from "./alert.js";
 import { claimAdd, claimLink, claimPreview, scansAreFull, startLinkCooldown } from "./limits.js";
-import { PERFECT_PREFIX, renderPerfect } from "./perfect.js";
+import { ADD_BUTTON, PERFECT_PREFIX, renderPerfect } from "./perfect.js";
 import {
   buildChannelIntro,
   getServerChannel,
@@ -55,6 +55,8 @@ const LINK_BUTTON = "link";
 const DM_ON_BUTTON = "dm-alerts:on";
 const LINK_MODAL = "linkmodal";
 const LINK_INPUT = "steam";
+const ADD_MODAL = "addmodal";
+const ADD_INPUT = "game";
 const PERFECT_COLOR = 0x66c0f4;
 const PRIVACY_SETTINGS = "https://steamcommunity.com/my/edit/settings";
 const PRIVATE_LINKED = `Your **Game details** are private, so I can't look for your 100% games. Add them one at a time with \`/add\`: I'll take your word for it and tell you when one adds achievements. Or set Game details to **Public** in [privacy settings](${PRIVACY_SETTINGS}) and I'll find them myself in the next few hours.`;
@@ -277,7 +279,7 @@ async function handleLink(
       interaction.client,
     );
     const count = (await listGames(interaction.user.id)).filter((g) => !g.lostAt).length;
-    status = `Watching **${count} game${count === 1 ? "" : "s"}** at 100%. New ones are picked up automatically. See them with \`/perfect\`.`;
+    status = `Watching **${count} game${count === 1 ? "" : "s"}** at 100%. New ones are picked up automatically. See them with \`/perfect\`. Missing one? Add it with \`/add\`.`;
   } catch (err) {
     console.error(`[scan] first scan of ${profile.steamId}: ${err instanceof Error ? err.message : err}`);
     status = "Steam had trouble partway through, so I'll finish looking for your 100% games in a few hours.";
@@ -320,11 +322,33 @@ function formatAddResult(result: AddResult): string {
     case "full":
       return "You're already watching as many games as I can track for one person.";
     case "unknown":
-      return "I can't find that game on Steam. Pick one from the list, or paste its store link.";
+      return "I can't find that game on Steam. Check the name, or paste its store link.";
   }
 }
 
-async function handleAdd(interaction: ChatInputCommandInteraction): Promise<void> {
+// Opened by /perfect's button. Modals can't suggest games as you type, so a
+// name goes to the store's best match, like /add without picking one.
+function buildAddModal(): ModalBuilder {
+  return new ModalBuilder()
+    .setCustomId(ADD_MODAL)
+    .setTitle("Add a 100% game")
+    .addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId(ADD_INPUT)
+          .setLabel("Full game name, store link or app id")
+          .setPlaceholder("Hacknet")
+          .setStyle(TextInputStyle.Short)
+          .setMaxLength(200)
+          .setRequired(true),
+      ),
+    );
+}
+
+async function handleAdd(
+  interaction: ChatInputCommandInteraction | ModalSubmitInteraction,
+  input: string,
+): Promise<void> {
   const link = await getLink(interaction.user.id);
   if (!link) {
     await interaction.editReply("Link your Steam profile first with `/link`.");
@@ -335,7 +359,7 @@ async function handleAdd(interaction: ChatInputCommandInteraction): Promise<void
     await interaction.editReply(`You just did that. Try again in ${wait} seconds.`);
     return;
   }
-  const appId = await toAppId(interaction.options.getString("game", true));
+  const appId = await toAppId(input);
   const result = appId ? await addGame(link, appId, interaction.client) : { kind: "unknown" as const };
   await interaction.editReply(formatAddResult(result));
 }
@@ -421,7 +445,7 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
     case "link":
       return handleLink(interaction, interaction.options.getString("steam", true));
     case "add":
-      return handleAdd(interaction);
+      return handleAdd(interaction, interaction.options.getString("game", true));
     case "perfect":
       await interaction.editReply(await renderPerfect(interaction.user.id));
       return;
@@ -499,9 +523,20 @@ export function registerCommands(client: Client): void {
       interaction.isButton() && interaction.guildId !== null && interaction.customId.startsWith(`${SHARE_PREFIX}:`);
     const isLinkButton = interaction.isButton() && interaction.customId === LINK_BUTTON;
     const isLinkModal = interaction.isModalSubmit() && interaction.customId === LINK_MODAL;
+    const isAddButton = interaction.isButton() && interaction.customId === ADD_BUTTON;
+    const isAddModal = interaction.isModalSubmit() && interaction.customId === ADD_MODAL;
     const isDmButton =
       interaction.isButton() && (interaction.customId === DM_ON_BUTTON || interaction.customId === STOP_DM_BUTTON);
-    if (!interaction.isChatInputCommand() && !isPage && !isShare && !isLinkButton && !isLinkModal && !isDmButton) {
+    if (
+      !interaction.isChatInputCommand() &&
+      !isPage &&
+      !isShare &&
+      !isLinkButton &&
+      !isLinkModal &&
+      !isAddButton &&
+      !isAddModal &&
+      !isDmButton
+    ) {
       return;
     }
     try {
@@ -518,6 +553,16 @@ export function registerCommands(client: Client): void {
       if (isLinkModal) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         await handleLink(interaction, interaction.fields.getTextInputValue(LINK_INPUT));
+        return;
+      }
+      if (isAddButton) {
+        await interaction.showModal(buildAddModal());
+        return;
+      }
+      if (isAddModal) {
+        // A new reply, so the /perfect list stays where it is.
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await handleAdd(interaction, interaction.fields.getTextInputValue(ADD_INPUT));
         return;
       }
       // Acknowledged first: Discord drops interactions after 3 seconds.

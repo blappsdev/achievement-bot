@@ -15,7 +15,7 @@ After adding it, type `/link` in any chat: commands work in DMs, group chats and
 - `/add game:` adds a 100% game the bot missed. It suggests games from the Steam store as you type, and also takes a store link or app id (for delisted games). If Steam shows your achievements, the game is only added once it confirms you have them all. If it doesn't (your **Game details** are private, or the game is hidden in your library), the bot takes your word for it and alerts you when the game adds achievements. It can't see you unlock the new ones either, so the reply, the alert and `/perfect` all say to run `/add` again once you have them. `/perfect` marks those games "added by you". Works once every 5 seconds.
 - `/alerts` turns DM alerts on or off. Every alert DM also has a **Stop DM alerts** button.
 - `/help` explains how to set it up.
-- `/perfect` shows your 100% games with their cover art and playtime, five to a page. Tabs sort them by name, achievement count or playtime, or show the ones that lost their 100%.
+- `/perfect` shows your 100% games with their cover art and playtime, five to a page. Tabs sort them by name, achievement count or playtime, or show the ones that lost their 100%. **Add a game** does the same as `/add`, without suggestions as you type.
 - `/unlink` stops the alerts and deletes your data.
 - `/share` chooses what the bot posts about you in the server you're in. Both options are off until you turn them on:
   - get pinged in the channel when a game loses its 100%, instead of (or without) a DM
@@ -34,6 +34,7 @@ Your Steam profile has to be public. With **Game details** public too, the bot f
 - **One alert per loss**: after the alert, the game shows as lost and isn't checked again until you get back to 100%, which the next 6-hour scan picks up. With DM alerts off and nothing shared in a server, lost games just show up in `/perfect`.
 - **DMs**: the bot only DMs people who pressed the button, and only about their own games: no welcome message, no announcements. Games that change in the same hourly check come as one DM, and DMs to different people are spaced out. This follows Discord's Developer Policy, which needs explicit permission to message someone.
 - **Posting in servers**: `/share` and `/channel` only work where the bot itself is in the server, because it posts there. If it can't post a lost 100% (the channel is gone, or you left the server), you get a DM instead if you turned those on.
+- **New features**: for a few weeks after one ships, posts in servers have a line about it at the bottom (`news.ts`), which goes away by itself on a set date. It's never on DMs.
 - **Celebrating**: if you share your new 100% games, the bot checks what you played recently every 30 minutes, so posts don't wait for the 6-hour scan. Games you finished before turning it on are never posted, and one scan posts at most five.
 - **Retired achievements** that can no longer be earned don't count against your 100%.
 - **Game details going private or public**: each 6-hour scan notes which it is. Once they're private, only games added with `/add` come in; once public again, the scans find the rest.
@@ -94,6 +95,7 @@ src/
   servers.ts   server channel, /share choices, posting in servers
   commands.ts  slash commands, /help, and the DM alert buttons
   perfect.ts   the /perfect pages
+  news.ts      the line about a new feature on server posts
   format.ts    number and playtime formatting
   limits.ts    /link and /add cooldowns, and the scan queue
   webhook.ts   receives Discord's "app added" events and counts them

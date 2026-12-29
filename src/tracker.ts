@@ -2,6 +2,7 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, type Client, DiscordAPIEr
 import { buildAlert, buildCelebration, type FinishedGame } from "./alert.js";
 import { getPool } from "./db.js";
 import { withScanSlot } from "./limits.js";
+import { withNews } from "./news.js";
 import { lostTargets, perfectTargets, postInServer } from "./servers.js";
 import {
   findCompleteCandidates,
@@ -474,7 +475,7 @@ async function celebrate(client: Client, link: SteamLink, finished: FinishedGame
         continue;
       }
       const count = (await listGames(link.discordUserId)).filter((g) => !g.lostAt).length;
-      const message = await buildCelebration(link.discordUserId, link.steamId, game, count);
+      const message = withNews(await buildCelebration(link.discordUserId, link.steamId, game, count));
       for (const target of targets) {
         if (await postInServer(client, target, link.discordUserId, message, "🎉")) {
           recordEvent("celebrate", {
@@ -637,7 +638,7 @@ async function sendAlert(
   let posted = false;
   for (const target of await lostTargets(row.discord_user_id)) {
     const ping = {
-      ...alert,
+      ...withNews(alert),
       content: `<@${row.discord_user_id}>`,
       allowedMentions: { users: [row.discord_user_id] },
     };
